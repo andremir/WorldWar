@@ -1,0 +1,1889 @@
+import type {
+  ArmyView,
+  BuildingId,
+  CaravanView,
+  CityRoadView,
+  CityView,
+  LatLng,
+  MyCityView,
+  NewCityInfo,
+  NodeType,
+  NodeView,
+  PathPoint,
+  Report,
+  Resources,
+  RoadView,
+  SupplyRouteView,
+  UnitCostInfo,
+  UnitId,
+  UpgradeInfo,
+} from '../../shared/types.ts';
+import {
+  BUILDINGS,
+  CARAVAN_DISPATCH_AT,
+  CARAVAN_LAND_KMH,
+  CARAVAN_WATER_KMH,
+  GALLEY_CAPACITY,
+  GAME_SPEED,
+  MAX_CITIES,
+  MAX_OUTPOST_RANGE_KM,
+  MAX_SUPPLY_ROUTES,
+  MIN_CITY_DISTANCE_KM,
+  MIN_NODE_SPACING_KM,
+  NODES_PER_CITY,
+  NODE_DEFS,
+  NODE_MAX_KM,
+  NODE_MIN_KM,
+  OUTPOST_BUILD_SEC,
+  OUTPOST_COST,
+  OUTPOST_STOCK_CAP,
+  ROAD_MAX_LEVEL,
+  UNITS,
+  baseProductionPerHour,
+  SHIP_CAPACITY,
+  SHIP_COST,
+  buildingCost,
+  buildingTimeMs,
+  newCityCost,
+  shipTimeMs,
+  shipsNeeded,
+  haversineKm,
+  roadCost,
+  roadSpeedFactor,
+  roadTimeMs,
+  storageCap,
+  timePath,
+  trainTimeMs,
+} from './defs.ts';
+import { findPath, isLand, isWater, nearWater, segmentCrossesWater } from './landgrid.ts';
+
+/** Per-segment water flags (length path.length-1): does each leg cross the sea? */
+function segmentWaterFlags(path: LatLng[]): boolean[] {
+  const flags: boolean[] = [];
+  for (let i = 1; i < path.length; i++) {
+    flags.push(segmentCrossesWater(path[i - 1].lat, path[i - 1].lng, path[i].lat, path[i].lng));
+  }
+  return flags;
+}
+
+/** Does a drawn road path cross any water along its way? */
+function pathCrossesWater(path: LatLng[]): boolean {
+  return segmentWaterFlags(path).some(Boolean);
+}
+import { JUNCTION_SNAP_KM, routeCaravan, type RoadForRouting } from './roadnet.ts';
+import { GeoIndex } from './spatial.ts';
+
+/** Cap on player-drawn road waypoints (endpoints included). */
+const MAX_ROAD_WAYPOINTS = 24;
+
+export interface Player {
+  id: string;
+  /** Firebase Auth UID — the stable identity across devices and sessions. */
+  uid: string;
+  email: string | null;
+  name: string;
+  /** Cities owned, capital first. */
+  cityIds: string[];
+  reports: Report[];
+  createdAt: number;
+}
+
+export interface City {
+  id: string;
+  ownerId: string;
+  name: string;
+  lat: number;
+  lng: number;
+  buildings: Record<BuildingId, number>;
+  resources: Resources;
+  lastUpdate: number;
+  buildQueue: { building: BuildingId; toLevel: number; finishAt: number } | null;
+  trainQueue: { unit: UnitId; count: number; finishAt: number }[];
+  units: Record<UnitId, number>;
+  /** Merchant Ships available for sea-road cargo. */
+  merchantShips: number;
+  shipBuild: { count: number; finishAt: number } | null;
+}
+
+export interface Outpost {
+  cityId: string;
+  readyAt: number;
+  stock: number;
+  lastUpdate: number;
+  roadLevel: number;
+  roadBuild: { level: number; finishAt: number } | null;
+  /** Player-drawn route the supply road follows (node → city); caravans travel it. */
+  roadPath?: LatLng[];
+  caravanOut: boolean;
+}
+
+export interface ResourceNode {
+  id: string;
+  type: NodeType;
+  lat: number;
+  lng: number;
+  /** Richness multiplier on the node type's base production. */
+  richness: number;
+  outpost: Outpost | null;
+}
+
+export interface Army {
+  id: string;
+  ownerId: string;
+  homeCityId: string;
+  mission: 'attack' | 'return';
+  targetType: 'city' | 'outpost' | 'caravan' | 'road';
+  targetId: string;
+  units: Record<UnitId, number>;
+  /** City-attack intent: raid / sack / conquer (default raid). */
+  intent?: 'raid' | 'sack' | 'conquer';
+  path: PathPoint[];
+  departAt: number;
+  arriveAt: number;
+  loot: Resources;
+}
+
+export interface Caravan {
+  id: string;
+  ownerId: string;
+  /** harvest = outpost→city; transfer = your city→your city; tribute = your city→another player. */
+  kind: 'harvest' | 'transfer' | 'tribute';
+  /** Set only for harvest caravans (the outpost of origin). */
+  nodeId?: string;
+  /** Origin city for transfer/tribute (needed to return escorts). */
+  originCityId?: string;
+  /** City that receives the goods (may belong to another player for tribute). */
+  destCityId: string;
+  cargo: Resources;
+  /** Troops guarding the shipment; fight raiders and travel with the cargo. */
+  escort?: Record<UnitId, number>;
+  /** Merchant Ships carrying this cargo across water; returned to origin on delivery. */
+  ships?: number;
+  /** Standing route that dispatched this caravan, if any. */
+  routeId?: string;
+  path: PathPoint[];
+  departAt: number;
+  arriveAt: number;
+}
+
+/** A standing supply route that auto-ships resources between two of a player's cities. */
+export interface SupplyRoute {
+  id: string;
+  ownerId: string;
+  fromCityId: string;
+  toCityId: string;
+  cargo: Resources;
+  /** Id of the caravan currently in flight for this route, or null. */
+  inFlight: string | null;
+}
+
+/** A player-built road between two of their own cities; speeds shipments along that pair. */
+export interface CityRoad {
+  id: string;
+  ownerId: string;
+  aCityId: string;
+  /** Destination city, or null when this is a connector ending at a junction on the network. */
+  bCityId: string | null;
+  level: number;
+  roadBuild: { level: number; finishAt: number } | null;
+  /** Player-drawn route from city A to city B / the junction (waypoints incl. both endpoints). */
+  path: LatLng[];
+}
+
+export interface World {
+  players: Record<string, Player>;
+  cities: Record<string, City>;
+  nodes: Record<string, ResourceNode>;
+  armies: Record<string, Army>;
+  caravans: Record<string, Caravan>;
+  cityRoads: Record<string, CityRoad>;
+  supplyRoutes: Record<string, SupplyRoute>;
+  nextId: number;
+  /** Seeded PRNG state — all game randomness flows through Game.rand() so that
+   * WAL action replay after a crash is deterministic. */
+  rngState: number;
+  /** Write-ahead-log sequence of the last mutation folded into this state. */
+  walSeq: number;
+}
+
+export function emptyWorld(): World {
+  return {
+    players: {},
+    cities: {},
+    nodes: {},
+    armies: {},
+    caravans: {},
+    cityRoads: {},
+    supplyRoutes: {},
+    nextId: 1,
+    rngState: 0x9e3779b9,
+    walSeq: 0,
+  };
+}
+
+const UNIT_IDS = Object.keys(UNITS) as UnitId[];
+const BUILDING_IDS = Object.keys(BUILDINGS) as BuildingId[];
+const RES_IDS = ['food', 'wood', 'stone', 'gold'] as const;
+
+function zeroUnits(): Record<UnitId, number> {
+  return { militia: 0, knight: 0, catapult: 0, galley: 0 };
+}
+
+function zeroRes(): Resources {
+  return { food: 0, wood: 0, stone: 0, gold: 0 };
+}
+
+/** Nearest point on segment AB to P, in lat/lng space (planar approx — fine at these scales). */
+function projectOnSegment(p: LatLng, a: LatLng, b: LatLng): LatLng {
+  const ax = a.lng;
+  const ay = a.lat;
+  const bx = b.lng;
+  const by = b.lat;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  if (len2 === 0) return { lat: a.lat, lng: a.lng };
+  let t = ((p.lng - ax) * dx + (p.lat - ay) * dy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  return { lat: ay + dy * t, lng: ax + dx * t };
+}
+
+function pathLengthKm(points: LatLng[]): number {
+  let km = 0;
+  for (let i = 1; i < points.length; i++) {
+    km += haversineKm(points[i - 1].lat, points[i - 1].lng, points[i].lat, points[i].lng);
+  }
+  return km;
+}
+
+/** Point at the halfway distance along a polyline (for placing a raid target). */
+function pathMidpoint(points: LatLng[]): LatLng {
+  if (points.length <= 1) return points[0];
+  const half = pathLengthKm(points) / 2;
+  let acc = 0;
+  for (let i = 1; i < points.length; i++) {
+    const seg = haversineKm(points[i - 1].lat, points[i - 1].lng, points[i].lat, points[i].lng);
+    if (acc + seg >= half) {
+      const f = seg > 0 ? (half - acc) / seg : 0;
+      return {
+        lat: points[i - 1].lat + (points[i].lat - points[i - 1].lat) * f,
+        lng: points[i - 1].lng + (points[i].lng - points[i - 1].lng) * f,
+      };
+    }
+    acc += seg;
+  }
+  return points[points.length - 1];
+}
+
+/**
+ * Validate and clean a player-drawn road path between two fixed endpoints.
+ * Returns [endpointA, ...intermediate, endpointB]; throws on abuse.
+ */
+function sanitizeRoadPath(raw: unknown, a: LatLng, b: LatLng): LatLng[] {
+  if (!Array.isArray(raw) || raw.length < 2) return [a, b];
+  const pts: LatLng[] = [];
+  for (const p of raw) {
+    const lat = Number((p as LatLng)?.lat);
+    const lng = Number((p as LatLng)?.lng);
+    if (!isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 85 || Math.abs(lng) > 180) {
+      throw new Error('Invalid road waypoint.');
+    }
+    pts.push({ lat, lng });
+  }
+  // Force the exact endpoints; keep interior waypoints.
+  const interior = pts.slice(1, -1).slice(0, MAX_ROAD_WAYPOINTS - 2);
+  const path = [a, ...interior, b];
+  const straight = haversineKm(a.lat, a.lng, b.lat, b.lng);
+  if (pathLengthKm(path) > Math.max(straight * 6, straight + 4000)) {
+    throw new Error('That road route is too roundabout.');
+  }
+  return path;
+}
+
+function endOf(path: PathPoint[]): PathPoint {
+  return path[path.length - 1];
+}
+
+/** Position along a timed path at `elapsed` ms after departure. */
+export function pathPosAt(path: PathPoint[], elapsed: number): { lat: number; lng: number } {
+  if (elapsed <= 0) return path[0];
+  const last = endOf(path);
+  if (elapsed >= last.t) return last;
+  for (let i = 1; i < path.length; i++) {
+    if (path[i].t >= elapsed) {
+      const a = path[i - 1];
+      const b = path[i];
+      const f = (elapsed - a.t) / Math.max(1, b.t - a.t);
+      return { lat: a.lat + (b.lat - a.lat) * f, lng: a.lng + (b.lng - a.lng) * f };
+    }
+  }
+  return last;
+}
+
+export class Game {
+  /** Spatial indexes so per-client viewport filtering doesn't scan the world. */
+  readonly cityIndex = new GeoIndex();
+  readonly nodeIndex = new GeoIndex();
+  /** uid → playerId for O(1) sign-in. */
+  private uidIndex = new Map<string, string>();
+
+  constructor(public world: World) {
+    for (const c of Object.values(world.cities)) this.cityIndex.insert(c.id, c.lat, c.lng);
+    for (const n of Object.values(world.nodes)) this.nodeIndex.insert(n.id, n.lat, n.lng);
+    for (const p of Object.values(world.players)) this.uidIndex.set(p.uid, p.id);
+  }
+
+  private newId(prefix: string): string {
+    return `${prefix}${this.world.nextId++}`;
+  }
+
+  /** Seeded PRNG (mulberry32) — deterministic given world.rngState, so WAL replay reproduces spawns. */
+  private rand(): number {
+    this.world.rngState = (this.world.rngState + 0x6d2b79f5) | 0;
+    let t = this.world.rngState;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  private report(playerId: string, text: string, at: number) {
+    const p = this.world.players[playerId];
+    if (!p) return;
+    p.reports.push({ at, text });
+    if (p.reports.length > 50) p.reports.splice(0, p.reports.length - 50);
+  }
+
+  // ---- players ----
+
+  findByUid(uid: string): Player | undefined {
+    const id = this.uidIndex.get(uid);
+    return id ? this.world.players[id] : undefined;
+  }
+
+  createPlayer(uid: string, email: string | null, name: string): Player {
+    const id = this.newId('p');
+    const player: Player = {
+      id,
+      uid,
+      email,
+      name,
+      cityIds: [],
+      reports: [],
+      createdAt: Date.now(),
+    };
+    this.world.players[id] = player;
+    this.uidIndex.set(uid, id);
+    this.report(id, `Welcome, ${name}! Click land on the map to found your capital.`, Date.now());
+    return player;
+  }
+
+  // ---- production ----
+
+  productionPerHour(city: City): Resources {
+    const base = baseProductionPerHour(city.buildings);
+    return {
+      food: base.food * GAME_SPEED,
+      wood: base.wood * GAME_SPEED,
+      stone: base.stone * GAME_SPEED,
+      gold: base.gold * GAME_SPEED,
+    };
+  }
+
+  applyProduction(city: City, now: number) {
+    const hours = (now - city.lastUpdate) / 3_600_000;
+    if (hours <= 0) return;
+    const prod = this.productionPerHour(city);
+    const cap = storageCap(city.buildings.townhall);
+    for (const r of RES_IDS) {
+      city.resources[r] = Math.min(cap, city.resources[r] + prod[r] * hours);
+    }
+    city.lastUpdate = now;
+  }
+
+  nodePerHour(node: ResourceNode): number {
+    return Math.round(NODE_DEFS[node.type].basePerHour * node.richness * GAME_SPEED);
+  }
+
+  applyOutpost(node: ResourceNode, now: number) {
+    const o = node.outpost;
+    if (!o || o.readyAt > now) return;
+    const from = Math.max(o.lastUpdate, o.readyAt);
+    const hours = (now - from) / 3_600_000;
+    if (hours <= 0) return;
+    o.stock = Math.min(OUTPOST_STOCK_CAP, o.stock + this.nodePerHour(node) * hours);
+    o.lastUpdate = now;
+  }
+
+  private canAfford(city: City, cost: Resources): boolean {
+    return RES_IDS.every((r) => city.resources[r] >= cost[r]);
+  }
+
+  private pay(city: City, cost: Resources) {
+    for (const r of RES_IDS) city.resources[r] -= cost[r];
+  }
+
+  private deposit(city: City, goods: Resources, now: number) {
+    this.applyProduction(city, now);
+    const cap = storageCap(city.buildings.townhall);
+    for (const r of RES_IDS) city.resources[r] = Math.min(cap, city.resources[r] + goods[r]);
+  }
+
+  // ---- world generation ----
+
+  private spawnNodesAround(city: City) {
+    const nearby = Object.values(this.world.nodes).filter(
+      (n) => haversineKm(n.lat, n.lng, city.lat, city.lng) < NODE_MAX_KM + 50,
+    );
+    let toSpawn = Math.max(0, NODES_PER_CITY - nearby.length);
+    const landTypes: NodeType[] = ['forest', 'forest', 'stone', 'gold', 'fertile', 'fertile', 'stone', 'gold'];
+    let attempts = 0;
+    let fishSpawned = nearby.some((n) => n.type === 'fish');
+    while (toSpawn > 0 && attempts < 80) {
+      attempts++;
+      const bearing = this.rand() * 2 * Math.PI;
+      const dist = NODE_MIN_KM + this.rand() * (NODE_MAX_KM - NODE_MIN_KM);
+      const lat = city.lat + (dist / 111.2) * Math.cos(bearing);
+      const lng = city.lng + ((dist / 111.2) * Math.sin(bearing)) / Math.max(0.2, Math.cos((city.lat * Math.PI) / 180));
+      if (Math.abs(lat) > 84) continue;
+      const tooClose = [...Object.values(this.world.nodes), ...Object.values(this.world.cities)].some(
+        (x) => haversineKm(x.lat, x.lng, lat, lng) < MIN_NODE_SPACING_KM,
+      );
+      if (tooClose) continue;
+
+      let type: NodeType;
+      let pos = { lat, lng };
+      if (!fishSpawned && !isLand(lat, lng)) {
+        type = 'fish';
+        fishSpawned = true;
+      } else if (isLand(lat, lng)) {
+        type = landTypes[Math.floor(this.rand() * landTypes.length)];
+      } else if (this.rand() < 0.3) {
+        type = 'fish';
+      } else {
+        continue;
+      }
+      const node: ResourceNode = {
+        id: this.newId('n'),
+        type,
+        lat: pos.lat,
+        lng: pos.lng,
+        richness: 0.8 + this.rand() * 0.7,
+        outpost: null,
+      };
+      this.world.nodes[node.id] = node;
+      this.nodeIndex.insert(node.id, node.lat, node.lng);
+      toSpawn--;
+    }
+  }
+
+  // ---- actions (throw Error with user-facing message on invalid input) ----
+
+  foundCity(player: Player, lat: number, lng: number, cityName: string, now: number): City {
+    const isFirst = player.cityIds.length === 0;
+
+    // --- validate everything before mutating anything ---
+    if (!isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 84 || Math.abs(lng) > 180) {
+      throw new Error('Invalid location.');
+    }
+    if (!isLand(lat, lng)) throw new Error('You can only found a city on land.');
+    for (const c of Object.values(this.world.cities)) {
+      if (haversineKm(lat, lng, c.lat, c.lng) < MIN_CITY_DISTANCE_KM) {
+        throw new Error(`Too close to ${c.name}. Settle at least ${MIN_CITY_DISTANCE_KM} km away.`);
+      }
+    }
+
+    let capital: City | undefined;
+    let cost = zeroRes();
+    if (!isFirst) {
+      if (player.cityIds.length >= MAX_CITIES) {
+        throw new Error(`City limit reached (max ${MAX_CITIES}).`);
+      }
+      capital = this.world.cities[player.cityIds[0]];
+      if (!capital) throw new Error('Your capital is missing.');
+      this.applyProduction(capital, now);
+      cost = newCityCost(player.cityIds.length);
+      if (!this.canAfford(capital, cost)) {
+        throw new Error(
+          `Not enough in your capital to settle here — needs ${cost.food}🌾 ${cost.wood}🪵 ${cost.stone}🪨 ${cost.gold}🪙.`,
+        );
+      }
+    }
+
+    // --- all checks passed: charge and build ---
+    if (capital) this.pay(capital, cost);
+    const fallbackName = isFirst ? `${player.name}'s Capital` : `${player.name}'s Colony`;
+    const name = cityName.trim().slice(0, 24) || fallbackName;
+    const city: City = {
+      id: this.newId('c'),
+      ownerId: player.id,
+      name,
+      lat,
+      lng,
+      buildings: {
+        townhall: 1,
+        farm: 1,
+        lumbermill: 1,
+        quarry: 1,
+        goldmine: 0,
+        barracks: 0,
+        harbor: 0,
+        wall: 0,
+      },
+      resources: { food: 750, wood: 750, stone: 500, gold: 250 },
+      lastUpdate: now,
+      buildQueue: null,
+      trainQueue: [],
+      units: zeroUnits(),
+      merchantShips: 0,
+      shipBuild: null,
+    };
+    this.world.cities[city.id] = city;
+    this.cityIndex.insert(city.id, city.lat, city.lng);
+    player.cityIds.push(city.id);
+    this.spawnNodesAround(city);
+    this.report(
+      player.id,
+      isFirst
+        ? `${name} founded. Resource nodes appeared nearby — claim them with outposts.`
+        : `${name} settled${nearWater(lat, lng) ? ' on the coast — build a Harbor here for ships!' : '.'}`,
+      now,
+    );
+    return city;
+  }
+
+  upgrade(player: Player, cityId: string, buildingId: BuildingId, now: number) {
+    const city = this.ownedCity(player, cityId);
+    if (!BUILDINGS[buildingId]) throw new Error('Unknown building.');
+    this.applyProduction(city, now);
+    if (city.buildQueue) throw new Error('Your builders are already busy.');
+    const current = city.buildings[buildingId];
+    const toLevel = current + 1;
+    if (toLevel > BUILDINGS[buildingId].maxLevel) throw new Error('Already at max level.');
+    if (buildingId !== 'townhall' && toLevel > city.buildings.townhall + 1) {
+      throw new Error(`Requires Town Hall level ${toLevel - 1}.`);
+    }
+    if (buildingId === 'harbor' && !nearWater(city.lat, city.lng)) {
+      throw new Error('Your city is too far from the sea for a Harbor.');
+    }
+    const cost = buildingCost(buildingId, toLevel);
+    if (!this.canAfford(city, cost)) throw new Error('Not enough resources.');
+    this.pay(city, cost);
+    city.buildQueue = { building: buildingId, toLevel, finishAt: now + buildingTimeMs(buildingId, toLevel) };
+  }
+
+  train(player: Player, cityId: string, unitId: UnitId, count: number, now: number) {
+    const city = this.ownedCity(player, cityId);
+    if (!UNITS[unitId]) throw new Error('Unknown unit.');
+    count = Math.floor(count);
+    if (!(count >= 1 && count <= 500)) throw new Error('Train between 1 and 500 units.');
+    const facility = unitId === 'galley' ? 'harbor' : 'barracks';
+    if (city.buildings[facility] < 1) {
+      throw new Error(`Build a ${BUILDINGS[facility].name} first.`);
+    }
+    if (city.trainQueue.length >= 5) throw new Error('Training queue is full.');
+    this.applyProduction(city, now);
+    const def = UNITS[unitId];
+    const cost: Resources = {
+      food: def.cost.food * count,
+      wood: def.cost.wood * count,
+      stone: def.cost.stone * count,
+      gold: def.cost.gold * count,
+    };
+    if (!this.canAfford(city, cost)) throw new Error('Not enough resources.');
+    this.pay(city, cost);
+    const startAt = city.trainQueue.length
+      ? city.trainQueue[city.trainQueue.length - 1].finishAt
+      : now;
+    city.trainQueue.push({
+      unit: unitId,
+      count,
+      finishAt: startAt + trainTimeMs(unitId, count, city.buildings[facility]),
+    });
+  }
+
+  /** Build Merchant Ships at a Harbor — they carry cargo across sea roads. */
+  buildShips(player: Player, cityId: string, count: number, now: number) {
+    const city = this.ownedCity(player, cityId);
+    count = Math.floor(count);
+    if (!(count >= 1 && count <= 100)) throw new Error('Build between 1 and 100 ships.');
+    if (city.buildings.harbor < 1) throw new Error('Build a Harbor first.');
+    if (city.shipBuild) throw new Error('The shipwrights are already busy.');
+    this.applyProduction(city, now);
+    const cost: Resources = {
+      food: SHIP_COST.food * count,
+      wood: SHIP_COST.wood * count,
+      stone: SHIP_COST.stone * count,
+      gold: SHIP_COST.gold * count,
+    };
+    if (!this.canAfford(city, cost)) throw new Error('Not enough resources.');
+    this.pay(city, cost);
+    city.shipBuild = { count, finishAt: now + shipTimeMs(count, city.buildings.harbor) };
+  }
+
+  buildOutpost(player: Player, cityId: string, nodeId: string, now: number) {
+    const city = this.ownedCity(player, cityId);
+    const node = this.world.nodes[nodeId];
+    if (!node) throw new Error('That resource node no longer exists.');
+    if (node.outpost) throw new Error('Already claimed — capture it with an army instead.');
+    const dist = haversineKm(city.lat, city.lng, node.lat, node.lng);
+    if (dist > MAX_OUTPOST_RANGE_KM) {
+      throw new Error(`Too far: ${Math.round(dist)} km (max ${MAX_OUTPOST_RANGE_KM} km from your city).`);
+    }
+    this.applyProduction(city, now);
+    if (!this.canAfford(city, OUTPOST_COST)) throw new Error('Not enough resources.');
+    this.pay(city, OUTPOST_COST);
+    const readyAt = now + Math.max(2000, (OUTPOST_BUILD_SEC / GAME_SPEED) * 1000);
+    node.outpost = {
+      cityId: city.id,
+      readyAt,
+      stock: 0,
+      lastUpdate: readyAt,
+      roadLevel: 0,
+      roadBuild: null,
+      caravanOut: false,
+    };
+    this.report(player.id, `Outpost under construction at ${NODE_DEFS[node.type].name}.`, now);
+  }
+
+  buildRoad(player: Player, nodeId: string, pathIn: unknown, now: number) {
+    const node = this.world.nodes[nodeId];
+    if (!node?.outpost) throw new Error('Not your outpost.');
+    const city = this.world.cities[node.outpost.cityId];
+    if (!city || city.ownerId !== player.id) throw new Error('Not your outpost.');
+    const o = node.outpost;
+    if (o.readyAt > now) throw new Error('The outpost is still under construction.');
+    if (o.roadBuild) throw new Error('Road crews are already working there.');
+    if (o.roadLevel >= ROAD_MAX_LEVEL) throw new Error('Road is already at max level.');
+    if (node.type === 'fish') throw new Error('Fishing grounds ship by boat — no road needed.');
+    const toLevel = o.roadLevel + 1;
+
+    // Path drawn on first build (node → city); upgrades reuse it.
+    if (!o.roadPath) {
+      const drawn = sanitizeRoadPath(pathIn, { lat: node.lat, lng: node.lng }, { lat: city.lat, lng: city.lng });
+      this.weldJunctions(drawn, player.id); // connect to any roads it crosses
+      o.roadPath = drawn;
+    }
+    const dist = pathLengthKm(o.roadPath);
+    const cost = roadCost(dist, toLevel);
+    this.applyProduction(city, now);
+    if (!this.canAfford(city, cost)) throw new Error('Not enough resources.');
+    this.pay(city, cost);
+    o.roadBuild = { level: toLevel, finishAt: now + roadTimeMs(dist, toLevel) };
+    this.report(player.id, `Road (level ${toLevel}) under construction to ${NODE_DEFS[node.type].name}.`, now);
+  }
+
+  // ---- trade & logistics ----
+
+  private cityRoadBetween(aId: string, bId: string): CityRoad | undefined {
+    return Object.values(this.world.cityRoads).find(
+      (r) => (r.aCityId === aId && r.bCityId === bId) || (r.aCityId === bId && r.bCityId === aId),
+    );
+  }
+
+  /** All of a player's built roads (city + outpost), as edges for network routing. */
+  private ownerRoadsForRouting(ownerId: string): RoadForRouting[] {
+    const out: RoadForRouting[] = [];
+    for (const r of Object.values(this.world.cityRoads)) {
+      if (r.ownerId === ownerId && r.level >= 1) out.push({ path: r.path, level: r.level });
+    }
+    for (const n of Object.values(this.world.nodes)) {
+      const o = n.outpost;
+      if (!o || o.roadLevel < 1) continue;
+      const city = this.world.cities[o.cityId];
+      if (!city || city.ownerId !== ownerId) continue;
+      out.push({
+        path: o.roadPath ?? [
+          { lat: n.lat, lng: n.lng },
+          { lat: city.lat, lng: city.lng },
+        ],
+        level: o.roadLevel,
+      });
+    }
+    return out;
+  }
+
+  /** The mutable stored paths of a player's roads (for welding junctions into). */
+  private ownerStoredPaths(ownerId: string): LatLng[][] {
+    const paths: LatLng[][] = [];
+    for (const r of Object.values(this.world.cityRoads)) {
+      if (r.ownerId === ownerId) paths.push(r.path);
+    }
+    for (const n of Object.values(this.world.nodes)) {
+      const o = n.outpost;
+      if (!o?.roadPath) continue;
+      const city = this.world.cities[o.cityId];
+      if (city?.ownerId === ownerId) paths.push(o.roadPath);
+    }
+    return paths;
+  }
+
+  /**
+   * If point V lands on one of the player's other roads, fuse it into that road
+   * (insert a shared vertex) and return the exact junction coordinate; else null.
+   */
+  private weldPoint(V: LatLng, ownerId: string, excludePath?: LatLng[]): LatLng | null {
+    for (const rp of this.ownerStoredPaths(ownerId)) {
+      if (rp === excludePath) continue;
+      // Reuse an existing nearby vertex if there is one.
+      let nearIdx = -1;
+      let nearD = Infinity;
+      for (let i = 0; i < rp.length; i++) {
+        const d = haversineKm(V.lat, V.lng, rp[i].lat, rp[i].lng);
+        if (d < nearD) {
+          nearD = d;
+          nearIdx = i;
+        }
+      }
+      if (nearIdx >= 0 && nearD < JUNCTION_SNAP_KM / 2) return { lat: rp[nearIdx].lat, lng: rp[nearIdx].lng };
+      // Otherwise insert the projection onto the nearest segment.
+      let bestI = -1;
+      let bestD = Infinity;
+      let bestP: LatLng | null = null;
+      for (let i = 1; i < rp.length; i++) {
+        const proj = projectOnSegment(V, rp[i - 1], rp[i]);
+        const d = haversineKm(V.lat, V.lng, proj.lat, proj.lng);
+        if (d < bestD) {
+          bestD = d;
+          bestI = i;
+          bestP = proj;
+        }
+      }
+      if (bestP && bestD < JUNCTION_SNAP_KM) {
+        rp.splice(bestI, 0, { lat: bestP.lat, lng: bestP.lng });
+        return { lat: bestP.lat, lng: bestP.lng };
+      }
+    }
+    return null;
+  }
+
+  /** Weld a new road's interior waypoints onto any existing road they pass near. */
+  private weldJunctions(path: LatLng[], ownerId: string) {
+    for (let vi = 1; vi < path.length - 1; vi++) {
+      const welded = this.weldPoint(path[vi], ownerId, path);
+      if (welded) path[vi] = welded;
+    }
+  }
+
+  /** Ship resources from one of your cities to any city (own = transfer, other = tribute). */
+  shipResources(
+    player: Player,
+    fromCityId: string,
+    toCityId: string,
+    cargoIn: Partial<Resources>,
+    escortIn: Partial<Record<UnitId, number>> | undefined,
+    now: number,
+  ) {
+    const from = this.ownedCity(player, fromCityId);
+    const to = this.world.cities[toCityId];
+    if (!to) throw new Error('Destination city no longer exists.');
+    if (to.id === from.id) throw new Error('Pick a different destination.');
+    this.applyProduction(from, now);
+
+    const cargo = zeroRes();
+    let total = 0;
+    for (const r of RES_IDS) {
+      const n = Math.floor(cargoIn[r] ?? 0);
+      if (n < 0) throw new Error('Invalid amount.');
+      if (n > from.resources[r]) throw new Error(`Not enough ${r} in ${from.name}.`);
+      cargo[r] = n;
+      total += n;
+    }
+    if (total === 0) throw new Error('Choose at least some resources to send.');
+
+    const escort = zeroUnits();
+    let escortTotal = 0;
+    for (const u of UNIT_IDS) {
+      const n = Math.floor(escortIn?.[u] ?? 0);
+      if (n < 0) throw new Error('Invalid escort count.');
+      if (n > from.units[u]) throw new Error(`Not enough ${UNITS[u].name}s to escort.`);
+      escort[u] = n;
+      escortTotal += n;
+    }
+
+    // Deduct now; dispatchTransfer throws (before any deduction) if no route.
+    const caravan = this.dispatchTransfer(player.id, from, to, cargo, escortTotal > 0 ? escort : undefined, undefined, now);
+    for (const r of RES_IDS) from.resources[r] -= cargo[r];
+    for (const u of UNIT_IDS) from.units[u] -= escort[u];
+
+    const esc = escortTotal > 0 ? ` (escorted by ${escortTotal})` : '';
+    if (caravan.kind === 'transfer') {
+      this.report(player.id, `🚚 Sent ${total} from ${from.name} to ${to.name}${esc}.`, now);
+    } else {
+      this.report(player.id, `🎁 Tribute of ${total} on its way to ${to.name}${esc}.`, now);
+      this.report(to.ownerId, `🎁 ${player.name} is sending you ${total} in tribute.`, now);
+    }
+  }
+
+  /** Build a transfer/tribute caravan (validates the route; does NOT deduct resources). */
+  private dispatchTransfer(
+    ownerId: string,
+    from: City,
+    to: City,
+    cargo: Resources,
+    escort: Record<UnitId, number> | undefined,
+    routeId: string | undefined,
+    now: number,
+  ): Caravan {
+    // Route through the shipper's whole road network (reuses connected roads).
+    const { path, totalMs, crossesWater } = routeCaravan(
+      this.ownerRoadsForRouting(ownerId),
+      { lat: from.lat, lng: from.lng },
+      { lat: to.lat, lng: to.lng },
+    );
+
+    // Crossing the sea needs Merchant Ships from the origin's Harbor to carry the cargo.
+    let ships: number | undefined;
+    if (crossesWater) {
+      const total = RES_IDS.reduce((s, r) => s + cargo[r], 0);
+      const need = shipsNeeded(total);
+      if (from.merchantShips < need) {
+        throw new Error(
+          `That route crosses the sea — need ${need} Merchant Ship${need > 1 ? 's' : ''} at ${from.name} (have ${from.merchantShips}). Build them at the Harbor.`,
+        );
+      }
+      from.merchantShips -= need;
+      ships = need;
+    }
+
+    const caravan: Caravan = {
+      id: this.newId('v'),
+      ownerId,
+      kind: to.ownerId === ownerId ? 'transfer' : 'tribute',
+      originCityId: from.id,
+      destCityId: to.id,
+      cargo: { ...cargo },
+      escort: escort ? { ...escort } : undefined,
+      ships,
+      routeId,
+      path,
+      departAt: now,
+      arriveAt: now + totalMs,
+    };
+    this.world.caravans[caravan.id] = caravan;
+    return caravan;
+  }
+
+  /** Create a standing supply route that auto-ships between two of your cities. */
+  createSupplyRoute(
+    player: Player,
+    fromCityId: string,
+    toCityId: string,
+    cargoIn: Partial<Resources>,
+    now: number,
+  ) {
+    const from = this.ownedCity(player, fromCityId);
+    const to = this.ownedCity(player, toCityId);
+    if (from.id === to.id) throw new Error('Pick two different cities.');
+    void now;
+    const cargo = zeroRes();
+    let total = 0;
+    for (const r of RES_IDS) {
+      const n = Math.floor(cargoIn[r] ?? 0);
+      if (n < 0) throw new Error('Invalid amount.');
+      cargo[r] = n;
+      total += n;
+    }
+    if (total === 0) throw new Error('Set an amount to ship each trip.');
+    const mine = Object.values(this.world.supplyRoutes).filter((r) => r.ownerId === player.id);
+    if (mine.length >= MAX_SUPPLY_ROUTES) throw new Error(`Route limit reached (max ${MAX_SUPPLY_ROUTES}).`);
+    if (mine.some((r) => r.fromCityId === from.id && r.toCityId === to.id)) {
+      throw new Error('You already have a route between those cities.');
+    }
+    const id = this.newId('sr');
+    this.world.supplyRoutes[id] = { id, ownerId: player.id, fromCityId: from.id, toCityId: to.id, cargo, inFlight: null };
+    this.report(player.id, `🔁 Supply route opened: ${from.name} → ${to.name} (${total} per trip).`, Date.now());
+  }
+
+  cancelSupplyRoute(player: Player, routeId: string) {
+    const route = this.world.supplyRoutes[routeId];
+    if (!route || route.ownerId !== player.id) throw new Error('Not your route.');
+    delete this.world.supplyRoutes[routeId];
+    this.report(player.id, '🔁 Supply route closed.', Date.now());
+  }
+
+  /** Build or upgrade a road between two of your own cities to speed shipments. */
+  buildCityRoad(player: Player, aCityId: string, bCityId: string, pathIn: unknown, now: number) {
+    const a = this.ownedCity(player, aCityId);
+    const b = this.ownedCity(player, bCityId);
+    if (a.id === b.id) throw new Error('Pick two different cities.');
+    let road = this.cityRoadBetween(a.id, b.id);
+    if (road?.roadBuild) throw new Error('Road crews are already working on that route.');
+    const level = road?.level ?? 0;
+    if (level >= ROAD_MAX_LEVEL) throw new Error('That road is already at max level.');
+    const toLevel = level + 1;
+
+    // Path is set on first build; upgrades reuse the existing route.
+    let path: LatLng[];
+    if (road) {
+      path = road.path;
+    } else {
+      path = sanitizeRoadPath(pathIn, { lat: a.lat, lng: a.lng }, { lat: b.lat, lng: b.lng });
+      this.weldJunctions(path, player.id); // connect to any roads it crosses
+      // A sea route (crosses water) needs a Harbor at BOTH cities.
+      if (pathCrossesWater(path) && (a.buildings.harbor < 1 || b.buildings.harbor < 1)) {
+        throw new Error(`This route crosses the sea — both ${a.name} and ${b.name} need a Harbor.`);
+      }
+    }
+    const dist = pathLengthKm(path);
+    const cost = roadCost(dist, toLevel);
+    this.applyProduction(a, now);
+    if (!this.canAfford(a, cost)) {
+      throw new Error(`Not enough in ${a.name} — road needs ${cost.wood}🪵 ${cost.stone}🪨 ${cost.gold}🪙.`);
+    }
+    this.pay(a, cost);
+    if (!road) {
+      road = {
+        id: this.newId('r'),
+        ownerId: player.id,
+        aCityId: a.id,
+        bCityId: b.id,
+        level: 0,
+        roadBuild: null,
+        path,
+      };
+      this.world.cityRoads[road.id] = road;
+    }
+    road.roadBuild = { level: toLevel, finishAt: now + roadTimeMs(dist, toLevel) };
+    this.report(player.id, `🛤 Road (level ${toLevel}) under construction between ${a.name} and ${b.name}.`, now);
+  }
+
+  /**
+   * Build a short connector road from one of your cities to a junction on an existing
+   * road — you pay only for the drawn segment, so joining the network is cheap.
+   */
+  buildRoadConnect(player: Player, fromCityId: string, pathIn: unknown, now: number) {
+    const from = this.ownedCity(player, fromCityId);
+    // Force the start at the city; keep the drawn waypoints (the last is the junction).
+    const raw = Array.isArray(pathIn) ? (pathIn as LatLng[]) : [];
+    if (raw.length < 2) throw new Error('Draw a path to an existing road.');
+    const path: LatLng[] = [{ lat: from.lat, lng: from.lng }];
+    for (const p of raw.slice(1, MAX_ROAD_WAYPOINTS)) {
+      const lat = Number(p?.lat);
+      const lng = Number(p?.lng);
+      if (!isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 85 || Math.abs(lng) > 180) {
+        throw new Error('Invalid waypoint.');
+      }
+      path.push({ lat, lng });
+    }
+
+    // The end must land on an existing road of yours — fuse it there (the junction).
+    const end = path[path.length - 1];
+    const junction = this.weldPoint(end, player.id, path);
+    if (!junction) {
+      throw new Error('A connector must end on one of your existing roads. Draw the last point onto a road.');
+    }
+    path[path.length - 1] = junction;
+    if (pathCrossesWater(path) && from.buildings.harbor < 1) {
+      throw new Error(`This connector crosses the sea — ${from.name} needs a Harbor.`);
+    }
+    this.weldJunctions(path, player.id); // fuse interior waypoints into the network too
+
+    const dist = pathLengthKm(path);
+    const cost = roadCost(dist, 1);
+    this.applyProduction(from, now);
+    if (!this.canAfford(from, cost)) {
+      throw new Error(`Not enough in ${from.name} — connector needs ${cost.wood}🪵 ${cost.stone}🪨 ${cost.gold}🪙.`);
+    }
+    this.pay(from, cost);
+    const road: CityRoad = {
+      id: this.newId('r'),
+      ownerId: player.id,
+      aCityId: from.id,
+      bCityId: null,
+      level: 0,
+      roadBuild: { level: 1, finishAt: now + roadTimeMs(dist, 1) },
+      path,
+    };
+    this.world.cityRoads[road.id] = road;
+    this.report(player.id, `🔗 Connector road (${Math.round(dist)} km) from ${from.name} joining your network.`, now);
+  }
+
+  /** Upgrade any of your city roads by id (works for connectors too). */
+  upgradeCityRoad(player: Player, roadId: string, now: number) {
+    const road = this.world.cityRoads[roadId];
+    if (!road || road.ownerId !== player.id) throw new Error('Not your road.');
+    if (road.roadBuild) throw new Error('Road crews are already working on that route.');
+    if (road.level >= ROAD_MAX_LEVEL) throw new Error('That road is already at max level.');
+    const from = this.world.cities[road.aCityId];
+    if (!from) throw new Error('Road origin is missing.');
+    const toLevel = road.level + 1;
+    const dist = pathLengthKm(road.path);
+    const cost = roadCost(dist, toLevel);
+    this.applyProduction(from, now);
+    if (!this.canAfford(from, cost)) {
+      throw new Error(`Not enough in ${from.name} — upgrade needs ${cost.wood}🪵 ${cost.stone}🪨 ${cost.gold}🪙.`);
+    }
+    this.pay(from, cost);
+    road.roadBuild = { level: toLevel, finishAt: now + roadTimeMs(dist, toLevel) };
+    this.report(player.id, `🛤 Upgrading a road to level ${toLevel}.`, now);
+  }
+
+  /** Compute path + timing for a group of units; throws if impossible. */
+  private march(
+    fromLat: number,
+    fromLng: number,
+    toLat: number,
+    toLng: number,
+    units: Record<UnitId, number>,
+  ): { path: PathPoint[]; totalMs: number } {
+    const hasShips = units.galley > 0;
+    const landUnits = units.militia + units.knight + units.catapult;
+    const mode = hasShips ? 'any' : 'land';
+    const route = findPath(fromLat, fromLng, toLat, toLng, mode);
+    if (!route) {
+      throw new Error(
+        hasShips
+          ? 'No route found.'
+          : 'No land route — your army needs War Galleys from a Harbor to cross the sea.',
+      );
+    }
+    const crossesWater = route.waypoints.some((w) => w.water);
+    if (crossesWater && landUnits > units.galley * GALLEY_CAPACITY) {
+      throw new Error(
+        `Not enough galleys: each carries ${GALLEY_CAPACITY} land units (${landUnits} to ferry, capacity ${units.galley * GALLEY_CAPACITY}).`,
+      );
+    }
+    let landKmh = Infinity;
+    for (const u of UNIT_IDS) {
+      if (units[u] > 0) landKmh = Math.min(landKmh, UNITS[u].speedKmh);
+    }
+    if (!isFinite(landKmh)) landKmh = 60;
+    const waterKmh = hasShips ? UNITS.galley.waterSpeedKmh : 30;
+    const { path, totalMs } = timePath(route.waypoints, landKmh, waterKmh);
+    return { path, totalMs };
+  }
+
+  attack(
+    player: Player,
+    cityId: string,
+    targetType: 'city' | 'outpost' | 'caravan' | 'road',
+    targetId: string,
+    unitCounts: Partial<Record<UnitId, number>>,
+    now: number,
+    intent: 'raid' | 'sack' | 'conquer' = 'raid',
+  ) {
+    const city = this.ownedCity(player, cityId);
+
+    const units = zeroUnits();
+    let total = 0;
+    for (const u of UNIT_IDS) {
+      const n = Math.floor(unitCounts[u] ?? 0);
+      if (n < 0) throw new Error('Invalid unit count.');
+      if (n > city.units[u]) throw new Error(`Not enough ${UNITS[u].name}s.`);
+      if (n > 0) {
+        units[u] = n;
+        total += n;
+      }
+    }
+    if (total === 0) throw new Error('Select at least one unit.');
+
+    let toLat: number;
+    let toLng: number;
+    let targetOwnerId: string | undefined;
+    let targetDesc: string;
+
+    if (targetType === 'city') {
+      const target = this.world.cities[targetId];
+      if (!target) throw new Error('Target city no longer exists.');
+      if (target.ownerId === player.id) throw new Error('You cannot attack your own city.');
+      toLat = target.lat;
+      toLng = target.lng;
+      targetOwnerId = target.ownerId;
+      targetDesc = target.name;
+    } else if (targetType === 'outpost') {
+      const node = this.world.nodes[targetId];
+      if (!node?.outpost) throw new Error('There is no outpost there.');
+      const ownerCity = this.world.cities[node.outpost.cityId];
+      if (ownerCity?.ownerId === player.id) throw new Error('That outpost is already yours.');
+      toLat = node.lat;
+      toLng = node.lng;
+      targetOwnerId = ownerCity?.ownerId;
+      targetDesc = `the ${NODE_DEFS[node.type].name} outpost`;
+    } else if (targetType === 'caravan') {
+      const caravan = this.world.caravans[targetId];
+      if (!caravan) throw new Error('That caravan is gone.');
+      if (caravan.ownerId === player.id) throw new Error('That caravan is yours.');
+      // Find an interception point: iterate rendezvous estimates.
+      let interceptAt = now;
+      let pos = pathPosAt(caravan.path, now - caravan.departAt);
+      for (let i = 0; i < 4; i++) {
+        const est = this.march(city.lat, city.lng, pos.lat, pos.lng, units);
+        interceptAt = now + est.totalMs;
+        if (interceptAt >= caravan.arriveAt) {
+          throw new Error('Your army is too slow to intercept that caravan before it arrives.');
+        }
+        pos = pathPosAt(caravan.path, interceptAt - caravan.departAt);
+      }
+      toLat = pos.lat;
+      toLng = pos.lng;
+      targetOwnerId = caravan.ownerId;
+      targetDesc = 'a caravan';
+    } else {
+      // road: march to the midpoint and raze it.
+      const road = this.world.cityRoads[targetId];
+      if (!road) throw new Error('That road no longer exists.');
+      if (road.ownerId === player.id) throw new Error('You cannot raze your own road.');
+      const a = this.world.cities[road.aCityId];
+      if (!a) throw new Error('That road no longer exists.');
+      const b = road.bCityId ? this.world.cities[road.bCityId] : undefined;
+      const mid = pathMidpoint(road.path);
+      toLat = mid.lat;
+      toLng = mid.lng;
+      targetOwnerId = road.ownerId;
+      targetDesc = b ? `the road between ${a.name} and ${b.name}` : `${a.name}'s connector road`;
+    }
+
+    const { path, totalMs } = this.march(city.lat, city.lng, toLat, toLng, units);
+    for (const u of UNIT_IDS) city.units[u] -= units[u];
+
+    const army: Army = {
+      id: this.newId('a'),
+      ownerId: player.id,
+      homeCityId: city.id,
+      mission: 'attack',
+      targetType,
+      targetId,
+      units,
+      intent: targetType === 'city' ? intent : undefined,
+      path,
+      departAt: now,
+      arriveAt: now + totalMs,
+      loot: zeroRes(),
+    };
+    this.world.armies[army.id] = army;
+
+    const verb =
+      targetType === 'city' && intent === 'conquer'
+        ? 'to conquer'
+        : targetType === 'city' && intent === 'sack'
+          ? 'to sack'
+          : 'on';
+    this.report(player.id, `Army marching ${verb} ${targetDesc}.`, now);
+    if (targetOwnerId && targetType !== 'caravan') {
+      this.report(targetOwnerId, `⚠️ ${player.name} is marching on ${targetDesc}!`, now);
+    }
+  }
+
+  /** Resolve a specific city the player owns. */
+  private ownedCity(player: Player, cityId: string): City {
+    if (player.cityIds.length === 0) throw new Error('Found a city first by clicking the map.');
+    const city = this.world.cities[cityId];
+    if (!city || city.ownerId !== player.id) throw new Error('That is not your city.');
+    return city;
+  }
+
+  // ---- tick ----
+
+  tick(now: number) {
+    for (const city of Object.values(this.world.cities)) {
+      if (city.buildQueue && city.buildQueue.finishAt <= now) {
+        city.buildings[city.buildQueue.building] = city.buildQueue.toLevel;
+        this.report(
+          city.ownerId,
+          `${BUILDINGS[city.buildQueue.building].name} upgraded to level ${city.buildQueue.toLevel} in ${city.name}.`,
+          now,
+        );
+        city.buildQueue = null;
+      }
+      while (city.trainQueue.length && city.trainQueue[0].finishAt <= now) {
+        const job = city.trainQueue.shift()!;
+        city.units[job.unit] += job.count;
+        this.report(city.ownerId, `${job.count} ${UNITS[job.unit].name}(s) ready in ${city.name}.`, now);
+      }
+      if (city.shipBuild && city.shipBuild.finishAt <= now) {
+        city.merchantShips += city.shipBuild.count;
+        this.report(city.ownerId, `⛵ ${city.shipBuild.count} Merchant Ship(s) launched at ${city.name}.`, now);
+        city.shipBuild = null;
+      }
+    }
+
+    for (const node of Object.values(this.world.nodes)) {
+      const o = node.outpost;
+      if (!o) continue;
+      if (o.roadBuild && o.roadBuild.finishAt <= now) {
+        o.roadLevel = o.roadBuild.level;
+        o.roadBuild = null;
+        const city = this.world.cities[o.cityId];
+        if (city) {
+          this.report(city.ownerId, `Road to ${NODE_DEFS[node.type].name} finished (level ${o.roadLevel}).`, now);
+        }
+      }
+      this.applyOutpost(node, now);
+      if (!o.caravanOut && o.stock >= CARAVAN_DISPATCH_AT && o.readyAt <= now) {
+        this.dispatchCaravan(node, now);
+      }
+    }
+
+    for (const road of Object.values(this.world.cityRoads)) {
+      if (road.roadBuild && road.roadBuild.finishAt <= now) {
+        road.level = road.roadBuild.level;
+        road.roadBuild = null;
+        const a = this.world.cities[road.aCityId];
+        const b = road.bCityId ? this.world.cities[road.bCityId] : undefined;
+        this.report(
+          road.ownerId,
+          b
+            ? `🛤 Road finished (level ${road.level}) between ${a?.name ?? '?'} and ${b.name}.`
+            : `🔗 Connector road finished (level ${road.level}) from ${a?.name ?? '?'}.`,
+          now,
+        );
+      }
+    }
+
+    // Standing supply routes: dispatch when idle and the source has the goods.
+    for (const route of Object.values(this.world.supplyRoutes)) {
+      if (route.inFlight && !this.world.caravans[route.inFlight]) route.inFlight = null;
+      if (route.inFlight) continue;
+      const from = this.world.cities[route.fromCityId];
+      const to = this.world.cities[route.toCityId];
+      const player = this.world.players[route.ownerId];
+      if (!from || !to || !player || from.ownerId !== route.ownerId || to.ownerId !== route.ownerId) {
+        delete this.world.supplyRoutes[route.id];
+        continue;
+      }
+      this.applyProduction(from, now);
+      if (!RES_IDS.every((r) => from.resources[r] >= route.cargo[r])) continue;
+      try {
+        const caravan = this.dispatchTransfer(route.ownerId, from, to, route.cargo, undefined, route.id, now);
+        for (const r of RES_IDS) from.resources[r] -= route.cargo[r];
+        route.inFlight = caravan.id;
+      } catch {
+        /* no route right now; try again next tick */
+      }
+    }
+
+    for (const caravan of Object.values(this.world.caravans)) {
+      if (caravan.arriveAt <= now) this.caravanArrived(caravan, now);
+    }
+
+    for (const army of Object.values(this.world.armies)) {
+      if (army.arriveAt <= now) this.armyArrived(army, now);
+    }
+  }
+
+  private dispatchCaravan(node: ResourceNode, now: number) {
+    const o = node.outpost!;
+    const city = this.world.cities[o.cityId];
+    if (!city) return;
+    let routed: { path: PathPoint[]; totalMs: number };
+    try {
+      // Route through the owner's road network (supply road + anything it joins).
+      routed = routeCaravan(
+        this.ownerRoadsForRouting(city.ownerId),
+        { lat: node.lat, lng: node.lng },
+        { lat: city.lat, lng: city.lng },
+      );
+    } catch {
+      return;
+    }
+    const { path, totalMs } = routed;
+    const amount = Math.floor(o.stock);
+    o.stock -= amount;
+    o.caravanOut = true;
+    const cargo = zeroRes();
+    cargo[NODE_DEFS[node.type].resource] = amount;
+    const caravan: Caravan = {
+      id: this.newId('v'),
+      ownerId: city.ownerId,
+      kind: 'harvest',
+      nodeId: node.id,
+      destCityId: city.id,
+      cargo,
+      path,
+      departAt: now,
+      arriveAt: now + totalMs,
+    };
+    this.world.caravans[caravan.id] = caravan;
+  }
+
+  private caravanArrived(caravan: Caravan, now: number) {
+    const dest = this.world.cities[caravan.destCityId];
+    const total = Math.round(
+      caravan.cargo.food + caravan.cargo.wood + caravan.cargo.stone + caravan.cargo.gold,
+    );
+    if (dest) {
+      this.deposit(dest, caravan.cargo, now);
+      if (caravan.kind === 'harvest') {
+        this.report(dest.ownerId, `📦 Caravan delivered ${total} goods to ${dest.name}.`, now);
+      } else if (caravan.kind === 'transfer') {
+        this.report(dest.ownerId, `🚚 Transfer of ${total} arrived at ${dest.name}.`, now);
+      } else {
+        // tribute: sender and recipient are different players.
+        const sender = this.world.players[caravan.ownerId];
+        this.report(caravan.ownerId, `🎁 Your tribute of ${total} reached ${dest.name}.`, now);
+        this.report(dest.ownerId, `🎁 Received ${total} tribute from ${sender?.name ?? '???'}.`, now);
+      }
+    }
+    // Harvest caravans free their outpost to dispatch the next load.
+    if (caravan.kind === 'harvest' && caravan.nodeId) {
+      const node = this.world.nodes[caravan.nodeId];
+      if (node?.outpost && node.outpost.cityId === caravan.destCityId) node.outpost.caravanOut = false;
+    }
+    // Deliver the escort: reinforce your own city, or march home from a tribute.
+    if (caravan.escort && UNIT_IDS.some((u) => caravan.escort![u] > 0)) {
+      if (caravan.kind === 'transfer' && dest && dest.ownerId === caravan.ownerId) {
+        for (const u of UNIT_IDS) dest.units[u] += caravan.escort[u];
+        this.report(caravan.ownerId, `🛡 Escort reinforced ${dest.name}.`, now);
+      } else {
+        this.returnEscortHome(caravan, now);
+      }
+    }
+    // Merchant Ships sail back to the origin's Harbor.
+    if (caravan.ships) {
+      const origin = caravan.originCityId ? this.world.cities[caravan.originCityId] : undefined;
+      if (origin && origin.ownerId === caravan.ownerId) origin.merchantShips += caravan.ships;
+    }
+    if (caravan.routeId) {
+      const r = this.world.supplyRoutes[caravan.routeId];
+      if (r && r.inFlight === caravan.id) r.inFlight = null;
+    }
+    delete this.world.caravans[caravan.id];
+  }
+
+  /** Send a caravan's escort back to its origin city as a returning army. */
+  private returnEscortHome(caravan: Caravan, now: number) {
+    const home = caravan.originCityId ? this.world.cities[caravan.originCityId] : undefined;
+    const end = caravan.path[caravan.path.length - 1];
+    if (!home || home.ownerId !== caravan.ownerId) return;
+    const units = { ...caravan.escort! };
+    try {
+      const { path, totalMs } = this.march(end.lat, end.lng, home.lat, home.lng, units);
+      const id = this.newId('a');
+      this.world.armies[id] = {
+        id,
+        ownerId: caravan.ownerId,
+        homeCityId: home.id,
+        mission: 'return',
+        targetType: 'city',
+        targetId: home.id,
+        units,
+        path,
+        departAt: now,
+        arriveAt: now + totalMs,
+        loot: zeroRes(),
+      };
+    } catch {
+      /* stranded escort disbands */
+    }
+  }
+
+  private armyArrived(army: Army, now: number) {
+    if (army.mission === 'return') {
+      const home = this.world.cities[army.homeCityId];
+      if (home && home.ownerId === army.ownerId) {
+        for (const u of UNIT_IDS) home.units[u] += army.units[u];
+        this.deposit(home, army.loot, now);
+        const lootTotal = Math.round(army.loot.food + army.loot.wood + army.loot.stone + army.loot.gold);
+        this.report(
+          army.ownerId,
+          lootTotal > 0
+            ? `Army returned to ${home.name} with ${lootTotal} loot.`
+            : `Army returned to ${home.name}.`,
+          now,
+        );
+      }
+      delete this.world.armies[army.id];
+      return;
+    }
+
+    const here = endOf(army.path);
+    if (army.targetType === 'city') {
+      const target = this.world.cities[army.targetId];
+      if (!target || target.ownerId === army.ownerId) {
+        this.sendHome(army, here.lat, here.lng, now);
+        return;
+      }
+      this.resolveBattle(army, target, now);
+    } else if (army.targetType === 'outpost') {
+      this.resolveOutpostRaid(army, here.lat, here.lng, now);
+    } else if (army.targetType === 'road') {
+      this.resolveRoadRaid(army, here.lat, here.lng, now);
+    } else {
+      this.resolveCaravanRaid(army, here.lat, here.lng, now);
+    }
+  }
+
+  private resolveRoadRaid(army: Army, lat: number, lng: number, now: number) {
+    const road = this.world.cityRoads[army.targetId];
+    const attacker = this.world.players[army.ownerId];
+    if (road) {
+      const owner = this.world.players[road.ownerId];
+      const a = this.world.cities[road.aCityId];
+      const b = road.bCityId ? this.world.cities[road.bCityId] : undefined;
+      const where = b ? `${a?.name ?? '?'}–${b.name}` : `${a?.name ?? '?'} connector`;
+      // Catapults are siege engines: they level the road entirely; others knock it down a grade.
+      const full = army.units.catapult > 0;
+      road.roadBuild = null;
+      road.level = full ? 0 : Math.max(0, road.level - 1);
+      if (road.level <= 0) {
+        delete this.world.cityRoads[road.id];
+        if (attacker) this.report(attacker.id, `🧨 Razed the ${where} road — the corridor is cut.`, now);
+        if (owner) this.report(owner.id, `🧨 ${attacker?.name ?? '???'} razed your ${where} road! Shipments lose the speed bonus.`, now);
+      } else {
+        if (attacker) this.report(attacker.id, `🧨 Damaged the ${where} road (now level ${road.level}).`, now);
+        if (owner) this.report(owner.id, `🧨 ${attacker?.name ?? '???'} damaged your ${where} road (now level ${road.level}).`, now);
+      }
+    } else if (attacker) {
+      this.report(attacker.id, 'The road was already gone when your army arrived.', now);
+    }
+    this.sendHome(army, lat, lng, now);
+  }
+
+  private resolveOutpostRaid(army: Army, lat: number, lng: number, now: number) {
+    const node = this.world.nodes[army.targetId];
+    const attacker = this.world.players[army.ownerId];
+    const myCity = this.world.cities[army.homeCityId];
+    if (!node?.outpost || !myCity || myCity.ownerId !== army.ownerId) {
+      this.sendHome(army, lat, lng, now);
+      return;
+    }
+    const oldCity = this.world.cities[node.outpost.cityId];
+    const dist = haversineKm(myCity.lat, myCity.lng, node.lat, node.lng);
+    this.applyOutpost(node, now);
+    const stock = Math.floor(node.outpost.stock);
+    if (dist > MAX_OUTPOST_RANGE_KM) {
+      // Too far to hold: torch it and take the stock.
+      const res = NODE_DEFS[node.type].resource;
+      army.loot[res] += stock;
+      node.outpost = null;
+      if (attacker) this.report(attacker.id, `🔥 Outpost at ${NODE_DEFS[node.type].name} razed, ${stock} ${res} seized.`, now);
+      if (oldCity) this.report(oldCity.ownerId, `🔥 Your outpost at ${NODE_DEFS[node.type].name} was razed by ${attacker?.name ?? '???'}!`, now);
+    } else {
+      node.outpost = {
+        cityId: myCity.id,
+        readyAt: now,
+        stock,
+        lastUpdate: now,
+        roadLevel: 0,
+        roadBuild: null,
+        caravanOut: false,
+      };
+      if (attacker) this.report(attacker.id, `🚩 Captured the ${NODE_DEFS[node.type].name} outpost (with ${stock} stock).`, now);
+      if (oldCity) this.report(oldCity.ownerId, `🚩 ${attacker?.name ?? '???'} captured your ${NODE_DEFS[node.type].name} outpost!`, now);
+    }
+    this.sendHome(army, lat, lng, now);
+  }
+
+  private resolveCaravanRaid(army: Army, lat: number, lng: number, now: number) {
+    const caravan = this.world.caravans[army.targetId];
+    const attacker = this.world.players[army.ownerId];
+    if (!caravan) {
+      if (attacker) this.report(attacker.id, 'The caravan slipped away before your army arrived.', now);
+      this.sendHome(army, lat, lng, now);
+      return;
+    }
+    const victim = this.world.players[caravan.ownerId];
+    const total = Math.round(caravan.cargo.food + caravan.cargo.wood + caravan.cargo.stone + caravan.cargo.gold);
+    const escort = caravan.escort;
+    const escorted = !!escort && UNIT_IDS.some((u) => escort[u] > 0);
+
+    if (escorted) {
+      let atk = 0;
+      for (const u of UNIT_IDS) atk += army.units[u] * UNITS[u].attack;
+      let def = 0;
+      for (const u of UNIT_IDS) def += escort![u] * UNITS[u].defense;
+      if (def >= atk) {
+        // Escort repels the raid: the raiders are broken; the shipment continues.
+        const escLoss = Math.min(0.9, Math.pow(atk / (def + 1), 1.2));
+        for (const u of UNIT_IDS) caravan.escort![u] = Math.floor(escort![u] * (1 - escLoss));
+        if (attacker) this.report(attacker.id, `🛡 The escort repelled your raid — your army was destroyed.`, now);
+        if (victim) this.report(victim.id, `🛡 Your escort fought off ${attacker?.name ?? 'a'} raid on a ${total}-goods shipment.`, now);
+        delete this.world.armies[army.id]; // raiders wiped out
+        return;
+      }
+      // Raiders overwhelm the escort: they take losses, then plunder.
+      const atkLoss = Math.min(0.9, Math.pow(def / (atk + 1), 1.1));
+      for (const u of UNIT_IDS) army.units[u] = Math.floor(army.units[u] * (1 - atkLoss));
+      if (victim) this.report(victim.id, `🏴 Your escort was overwhelmed by ${attacker?.name ?? '???'} and the ${total}-goods shipment was plundered.`, now);
+    }
+
+    for (const r of RES_IDS) army.loot[r] += caravan.cargo[r];
+    if (caravan.kind === 'harvest' && caravan.nodeId) {
+      const node = this.world.nodes[caravan.nodeId];
+      if (node?.outpost && node.outpost.cityId === caravan.destCityId) node.outpost.caravanOut = false;
+    }
+    if (caravan.routeId) {
+      const rt = this.world.supplyRoutes[caravan.routeId];
+      if (rt && rt.inFlight === caravan.id) rt.inFlight = null;
+    }
+    delete this.world.caravans[caravan.id];
+    const what = caravan.kind === 'tribute' ? 'tribute' : caravan.kind === 'transfer' ? 'transfer' : 'caravan';
+    if (attacker) this.report(attacker.id, `🏴 ${caravan.kind === 'harvest' ? 'Caravan' : 'Shipment'} plundered — ${total} goods seized!`, now);
+    if (!escorted && victim) this.report(victim.id, `🏴 Your ${what} was plundered by ${attacker?.name ?? '???'} (${total} goods lost).`, now);
+    // Survivors (if any) march home with the loot.
+    if (UNIT_IDS.some((u) => army.units[u] > 0)) this.sendHome(army, lat, lng, now);
+    else delete this.world.armies[army.id];
+  }
+
+  private resolveBattle(army: Army, city: City, now: number) {
+    this.applyProduction(city, now);
+    const attacker = this.world.players[army.ownerId];
+    const defender = this.world.players[city.ownerId];
+
+    let atkPower = 0;
+    for (const u of UNIT_IDS) atkPower += army.units[u] * UNITS[u].attack;
+    let defPower = 0;
+    for (const u of UNIT_IDS) defPower += city.units[u] * UNITS[u].defense;
+    defPower *= 1 + 0.1 * city.buildings.wall;
+    // A garrison-less city still has a token defense so battles never divide by zero.
+    defPower += 10;
+
+    const attackerWins = atkPower > defPower;
+    if (attackerWins) {
+      const lossRatio = Math.min(0.95, Math.pow(defPower / atkPower, 1.5));
+      for (const u of UNIT_IDS) army.units[u] = Math.floor(army.units[u] * (1 - lossRatio));
+      city.units = zeroUnits(); // garrison destroyed
+      // Catapults breach the walls.
+      if (city.buildings.wall > 0 && army.units.catapult > 0) {
+        city.buildings.wall = Math.max(0, city.buildings.wall - Math.ceil(army.units.catapult / 5));
+      }
+      // Loot up to half the stockpile, capped by carry capacity.
+      let capacity = 0;
+      for (const u of UNIT_IDS) capacity += army.units[u] * UNITS[u].carry;
+      for (const r of RES_IDS) {
+        const take = Math.min(city.resources[r] * 0.5, capacity / 4);
+        army.loot[r] = Math.round(take);
+        city.resources[r] -= take;
+      }
+      const loot = Math.round(army.loot.food + army.loot.wood + army.loot.stone + army.loot.gold);
+
+      const intent = army.intent ?? 'raid';
+      const hasSiege = army.units.catapult > 0;
+      const wallsDown = city.buildings.wall === 0;
+      const hasRoom = !!attacker && attacker.cityIds.length < MAX_CITIES;
+
+      // CONQUER: siege breached the walls, you have room → the city is yours.
+      if (intent === 'conquer' && hasSiege && wallsDown && hasRoom) {
+        this.captureCity(army, city, attacker!, defender, now);
+        return;
+      }
+      // SACK: siege engines demolish the city's buildings (it stays with its owner).
+      if ((intent === 'sack' || intent === 'conquer') && hasSiege) {
+        this.sackCity(city, army, now);
+        if (attacker) this.report(attacker.id, `🔥 Sacked ${city.name} — its buildings lie in ruins${loot ? `, looted ${loot}` : ''}.`, now);
+        if (defender) this.report(defender.id, `🔥 ${attacker?.name ?? 'An army'} sacked ${city.name} — buildings destroyed, ${loot} looted.`, now);
+        if (intent === 'conquer' && attacker) {
+          this.report(attacker.id, wallsDown ? '(No room for another city — sacked it instead.)' : '(Walls held — sacked it instead of taking it.)', now);
+        }
+      } else {
+        if (attacker)
+          this.report(attacker.id, `🗡 Victory at ${city.name}! Lost ${Math.round(lossRatio * 100)}% of the army, looted ${loot}.`, now);
+        if (defender)
+          this.report(defender.id, `💥 ${city.name} was raided by ${attacker?.name ?? 'unknown'} — garrison destroyed, ${loot} resources looted.`, now);
+      }
+      const anySurvivors = UNIT_IDS.some((u) => army.units[u] > 0);
+      if (anySurvivors) this.sendHome(army, city.lat, city.lng, now);
+      else delete this.world.armies[army.id];
+    } else {
+      const defLossRatio = Math.min(0.95, Math.pow(atkPower / defPower, 1.5));
+      for (const u of UNIT_IDS) city.units[u] = Math.floor(city.units[u] * (1 - defLossRatio));
+      if (attacker)
+        this.report(attacker.id, `☠️ Your army was wiped out at the walls of ${city.name}.`, now);
+      if (defender)
+        this.report(defender.id, `🛡 ${city.name} repelled ${attacker?.name ?? 'an'} attack, losing ${Math.round(defLossRatio * 100)}% of the garrison.`, now);
+      delete this.world.armies[army.id];
+    }
+  }
+
+  /** Siege engines demolish a sacked city's buildings (it stays with its owner). */
+  private sackCity(city: City, army: Army, _now: number) {
+    const cats = army.units.catapult;
+    const thDrop = Math.min(3, Math.ceil(cats / 4));
+    city.buildings.townhall = Math.max(1, city.buildings.townhall - thDrop);
+    const otherDrop = Math.min(2, Math.ceil(cats / 6));
+    for (const b of BUILDING_IDS) {
+      if (b === 'townhall') continue;
+      city.buildings[b] = Math.max(0, city.buildings[b] - otherDrop);
+    }
+    // Buildings can't exceed the (now-lower) Town Hall level.
+    for (const b of BUILDING_IDS) {
+      if (b !== 'townhall') city.buildings[b] = Math.min(city.buildings[b], city.buildings.townhall);
+    }
+    city.buildQueue = null;
+    city.trainQueue = [];
+    city.shipBuild = null;
+    // Storage cap dropped with the Town Hall — clamp the stockpile.
+    const cap = storageCap(city.buildings.townhall);
+    for (const r of RES_IDS) city.resources[r] = Math.min(city.resources[r], cap);
+  }
+
+  /** Transfer a conquered city to the attacker; their surviving army garrisons it. */
+  private captureCity(army: Army, city: City, attacker: Player, defender: Player | undefined, now: number) {
+    const oldName = city.name;
+    // Remove from the old owner.
+    if (defender) defender.cityIds = defender.cityIds.filter((id) => id !== city.id);
+    // Hand it over.
+    city.ownerId = attacker.id;
+    attacker.cityIds.push(city.id);
+    city.buildQueue = null;
+    city.trainQueue = [];
+    city.shipBuild = null;
+    city.units = { ...army.units }; // survivors occupy the city
+    city.lastUpdate = now;
+    delete this.world.armies[army.id];
+
+    this.report(attacker.id, `🏰 Conquered ${oldName}! It flies your banner now.`, now);
+    if (defender) {
+      this.report(defender.id, `🏰 ${oldName} has fallen to ${attacker.name}!`, now);
+      if (defender.cityIds.length === 0) {
+        this.report(defender.id, `☠️ Your last city is lost — found a new capital on the map to return to the war.`, now);
+      }
+    }
+  }
+
+  private sendHome(army: Army, fromLat: number, fromLng: number, now: number) {
+    const home = this.world.cities[army.homeCityId];
+    if (!home) {
+      delete this.world.armies[army.id];
+      return;
+    }
+    try {
+      const { path, totalMs } = this.march(fromLat, fromLng, home.lat, home.lng, army.units);
+      army.mission = 'return';
+      army.targetType = 'city';
+      army.targetId = home.id;
+      army.path = path;
+      army.departAt = now;
+      army.arriveAt = now + totalMs;
+    } catch {
+      // Survivors stranded without ships etc. — the army disbands.
+      delete this.world.armies[army.id];
+    }
+  }
+
+  // ---- views ----
+
+  cityView(city: City): CityView {
+    return {
+      id: city.id,
+      name: city.name,
+      ownerId: city.ownerId,
+      ownerName: this.world.players[city.ownerId]?.name ?? '???',
+      lat: city.lat,
+      lng: city.lng,
+      size: city.buildings.townhall,
+    };
+  }
+
+  /** Cost/time/eligibility for the next upgrade of every building. */
+  private upgradeInfos(city: City, coastal: boolean): Record<BuildingId, UpgradeInfo> {
+    const out = {} as Record<BuildingId, UpgradeInfo>;
+    for (const b of BUILDING_IDS) {
+      const current = city.buildings[b];
+      const toLevel = current + 1;
+      const cost = buildingCost(b, toLevel);
+      let locked: string | null = null;
+      if (toLevel > BUILDINGS[b].maxLevel) locked = 'Max level reached';
+      else if (b !== 'townhall' && toLevel > city.buildings.townhall + 1) {
+        locked = `Needs Town Hall level ${toLevel - 1}`;
+      } else if (b === 'harbor' && !coastal) locked = 'Not on the coast';
+      out[b] = {
+        toLevel,
+        cost,
+        timeSec: Math.round(buildingTimeMs(b, toLevel) / 1000),
+        affordable: RES_IDS.every((r) => city.resources[r] >= cost[r]),
+        locked,
+      };
+    }
+    return out;
+  }
+
+  private unitCostInfos(city: City): Record<UnitId, UnitCostInfo> {
+    const out = {} as Record<UnitId, UnitCostInfo>;
+    for (const u of UNIT_IDS) {
+      const facility: BuildingId = u === 'galley' ? 'harbor' : 'barracks';
+      out[u] = {
+        cost: { ...UNITS[u].cost },
+        facility,
+        available: city.buildings[facility] >= 1,
+      };
+    }
+    return out;
+  }
+
+  /** Cost/eligibility to settle another city (null before the capital exists). */
+  newCityInfo(player: Player, now: number): NewCityInfo | null {
+    if (player.cityIds.length === 0) return null;
+    const cost = newCityCost(player.cityIds.length);
+    const capital = this.world.cities[player.cityIds[0]];
+    let affordable = false;
+    if (capital) {
+      this.applyProduction(capital, now);
+      affordable = RES_IDS.every((r) => capital.resources[r] >= cost[r]);
+    }
+    return { cost, affordable, atCap: player.cityIds.length >= MAX_CITIES, maxCities: MAX_CITIES };
+  }
+
+  myCityView(city: City, now: number): MyCityView {
+    this.applyProduction(city, now);
+    const coastal = nearWater(city.lat, city.lng);
+    return {
+      ...this.cityView(city),
+      buildings: { ...city.buildings },
+      resources: {
+        food: Math.floor(city.resources.food),
+        wood: Math.floor(city.resources.wood),
+        stone: Math.floor(city.resources.stone),
+        gold: Math.floor(city.resources.gold),
+      },
+      productionPerHour: this.productionPerHour(city),
+      storageCap: storageCap(city.buildings.townhall),
+      units: { ...city.units },
+      buildQueue: city.buildQueue ? { ...city.buildQueue } : null,
+      trainQueue: city.trainQueue.map((t) => ({ ...t })),
+      coastal,
+      upgrades: this.upgradeInfos(city, coastal),
+      unitCosts: this.unitCostInfos(city),
+      merchantShips: city.merchantShips,
+      shipBuild: city.shipBuild ? { ...city.shipBuild } : null,
+      shipCapacity: SHIP_CAPACITY,
+      shipCost: { ...SHIP_COST },
+    };
+  }
+
+  nodeView(node: ResourceNode, now: number): NodeView {
+    let outpost: NodeView['outpost'] = null;
+    if (node.outpost) {
+      this.applyOutpost(node, now);
+      const city = this.world.cities[node.outpost.cityId];
+      outpost = {
+        ownerId: city?.ownerId ?? '',
+        ownerName: city ? (this.world.players[city.ownerId]?.name ?? '???') : '???',
+        cityId: node.outpost.cityId,
+        cityName: city?.name ?? '???',
+        readyAt: node.outpost.readyAt,
+        stock: Math.floor(node.outpost.stock),
+        roadLevel: node.outpost.roadLevel,
+        roadBuild: node.outpost.roadBuild ? { ...node.outpost.roadBuild } : null,
+      };
+    }
+    return {
+      id: node.id,
+      type: node.type,
+      lat: node.lat,
+      lng: node.lng,
+      perHour: this.nodePerHour(node),
+      outpost,
+    };
+  }
+
+  armyView(army: Army, forPlayerId: string): ArmyView {
+    const view: ArmyView = {
+      id: army.id,
+      ownerId: army.ownerId,
+      ownerName: this.world.players[army.ownerId]?.name ?? '???',
+      mission: army.mission,
+      targetType: army.targetType,
+      targetId: army.targetId,
+      path: army.path,
+      departAt: army.departAt,
+      arriveAt: army.arriveAt,
+    };
+    if (army.ownerId === forPlayerId) view.units = { ...army.units };
+    return view;
+  }
+
+  caravanView(caravan: Caravan, forPlayerId: string): CaravanView {
+    const escortTotal = caravan.escort ? UNIT_IDS.reduce((s, u) => s + caravan.escort![u], 0) : 0;
+    const view: CaravanView = {
+      id: caravan.id,
+      ownerId: caravan.ownerId,
+      ownerName: this.world.players[caravan.ownerId]?.name ?? '???',
+      kind: caravan.kind,
+      nodeId: caravan.nodeId,
+      path: caravan.path,
+      departAt: caravan.departAt,
+      arriveAt: caravan.arriveAt,
+      cargoTotal: Math.round(
+        caravan.cargo.food + caravan.cargo.wood + caravan.cargo.stone + caravan.cargo.gold,
+      ),
+      escortTotal,
+    };
+    if (caravan.ownerId === forPlayerId) {
+      view.cargo = { ...caravan.cargo };
+      if (caravan.escort) view.escort = { ...caravan.escort };
+    }
+    return view;
+  }
+
+  supplyRouteViews(player: Player): SupplyRouteView[] {
+    const out: SupplyRouteView[] = [];
+    for (const r of Object.values(this.world.supplyRoutes)) {
+      if (r.ownerId !== player.id) continue;
+      const a = this.world.cities[r.fromCityId];
+      const b = this.world.cities[r.toCityId];
+      if (!a || !b) continue;
+      out.push({
+        id: r.id,
+        fromCityId: a.id,
+        fromName: a.name,
+        toCityId: b.id,
+        toName: b.name,
+        cargo: { ...r.cargo },
+        inFlight: !!r.inFlight,
+      });
+    }
+    return out;
+  }
+
+  roadViews(): RoadView[] {
+    const roads: RoadView[] = [];
+    for (const node of Object.values(this.world.nodes)) {
+      const o = node.outpost;
+      if (!o || o.roadLevel < 1) continue;
+      const city = this.world.cities[o.cityId];
+      if (!city) continue;
+      roads.push({
+        fromLat: city.lat,
+        fromLng: city.lng,
+        toLat: node.lat,
+        toLng: node.lng,
+        level: o.roadLevel,
+        path: o.roadPath ? o.roadPath.map((p) => ({ ...p })) : undefined,
+        water: o.roadPath ? segmentWaterFlags(o.roadPath) : undefined,
+      });
+    }
+    for (const r of Object.values(this.world.cityRoads)) {
+      if (r.level < 1) continue;
+      const a = this.world.cities[r.aCityId];
+      if (!a) continue;
+      const end = r.path[r.path.length - 1];
+      roads.push({
+        fromLat: a.lat,
+        fromLng: a.lng,
+        toLat: end.lat,
+        toLng: end.lng,
+        level: r.level,
+        city: true,
+        id: r.id,
+        ownerId: r.ownerId,
+        ownerName: this.world.players[r.ownerId]?.name ?? '???',
+        path: r.path.map((p) => ({ ...p })),
+        water: segmentWaterFlags(r.path),
+      });
+    }
+    return roads;
+  }
+
+  /** The player's city roads (incl. connectors), for the logistics management panel. */
+  cityRoadViews(player: Player): CityRoadView[] {
+    const out: CityRoadView[] = [];
+    for (const r of Object.values(this.world.cityRoads)) {
+      if (r.ownerId !== player.id) continue;
+      const a = this.world.cities[r.aCityId];
+      if (!a) continue;
+      const b = r.bCityId ? this.world.cities[r.bCityId] : undefined;
+      out.push({
+        id: r.id,
+        aCityId: a.id,
+        aName: a.name,
+        bCityId: b?.id ?? null,
+        bName: b?.name ?? '🔗 network',
+        level: r.level,
+        building: r.roadBuild ? { ...r.roadBuild } : null,
+        distanceKm: Math.round(pathLengthKm(r.path)),
+      });
+    }
+    return out;
+  }
+}

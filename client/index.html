@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WorldWar — one Earth, one war</title>
+  </head>
+  <body>
+    <div id="app">
+      <div id="map"></div>
+
+      <div id="topbar" class="hidden">
+        <span id="empire-name" class="brand"></span>
+        <span class="res" title="Food">🌾 <b id="res-food">0</b></span>
+        <span class="res" title="Wood">🪵 <b id="res-wood">0</b></span>
+        <span class="res" title="Stone">🪨 <b id="res-stone">0</b></span>
+        <span class="res" title="Gold">🪙 <b id="res-gold">0</b></span>
+        <span class="res dim" title="Storage capacity">📦 <span id="res-cap">0</span></span>
+        <span class="spacer"></span>
+        <span class="dim"><b id="player-count">0</b> empires online-world</span>
+        <span class="dim account" id="account-email" title="Signed in"></span>
+        <button id="topbar-signout" class="link">Sign out</button>
+      </div>
+
+      <div id="sidebar" class="hidden"></div>
+
+      <div id="log" class="hidden">
+        <div class="log-title">Reports</div>
+        <div id="log-entries"></div>
+      </div>
+
+      <div id="banner" class="hidden"></div>
+
+      <div id="join-overlay">
+        <div class="join-card">
+          <h1>🌍 WorldWar</h1>
+          <p>One planet. Every player on the same map.<br />Sign in and your empire follows you to any device.</p>
+
+          <!-- Sign in / register with email + password -->
+          <div id="auth-forms">
+            <button id="google-btn" class="google-btn">
+              <span class="g">G</span> Continue with Google
+            </button>
+            <div class="divider"><span>or</span></div>
+            <input id="email" type="email" placeholder="Email" autocomplete="email" />
+            <input id="password" type="password" placeholder="Password" autocomplete="current-password" />
+            <button id="signin-btn">Sign in</button>
+            <button id="register-btn" class="secondary">Create account</button>
+            <p id="auth-error" class="error"></p>
+          </div>
+
+          <!-- First-time empire naming, shown after auth for brand-new accounts -->
+          <div id="name-form" class="hidden">
+            <p class="signed-as">Signed in as <b id="signed-email"></b></p>
+            <input id="empire-input" maxlength="20" placeholder="Name your empire" />
+            <button id="name-btn">Found your empire</button>
+            <button id="signout-link" class="link">Sign out</button>
+            <p id="name-error" class="error"></p>
+          </div>
+
+          <div id="auth-loading" class="hidden"><p class="dim">Loading…</p></div>
+        </div>
+      </div>
+
+      <div id="toast" class="hidden"></div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

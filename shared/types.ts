@@ -1,0 +1,330 @@
+// Shared protocol types between server and client.
+
+export interface Resources {
+  food: number;
+  wood: number;
+  stone: number;
+  gold: number;
+}
+
+export type ResourceId = keyof Resources;
+
+export type BuildingId =
+  | 'townhall'
+  | 'farm'
+  | 'lumbermill'
+  | 'quarry'
+  | 'goldmine'
+  | 'barracks'
+  | 'harbor'
+  | 'wall';
+
+export type UnitId = 'militia' | 'knight' | 'catapult' | 'galley';
+
+export type NodeType = 'forest' | 'stone' | 'gold' | 'fertile' | 'fish';
+
+export interface BuildingDef {
+  name: string;
+  desc: string;
+  baseCost: Resources;
+  /** Real-time seconds at level 1 (before game speed). */
+  baseTimeSec: number;
+  maxLevel: number;
+}
+
+export interface UnitDef {
+  name: string;
+  attack: number;
+  defense: number;
+  /** km/h on land, before game speed. */
+  speedKmh: number;
+  /** km/h at sea, before game speed (only meaningful for ships). */
+  waterSpeedKmh: number;
+  /** Loot carry capacity. */
+  carry: number;
+  cost: Resources;
+  baseTimeSec: number;
+}
+
+/** A point along a movement path; t is ms offset from departAt. */
+export interface PathPoint {
+  lat: number;
+  lng: number;
+  t: number;
+}
+
+// ---- Views sent to clients ----
+
+export interface CityView {
+  id: string;
+  name: string;
+  ownerId: string;
+  ownerName: string;
+  lat: number;
+  lng: number;
+  /** Town hall level, shown as city size. */
+  size: number;
+}
+
+export interface UpgradeInfo {
+  /** Level this building would become on the next upgrade. */
+  toLevel: number;
+  cost: Resources;
+  /** Real-time seconds the upgrade takes (after game speed). */
+  timeSec: number;
+  /** True if the city currently has the resources. */
+  affordable: boolean;
+  /** Reason it can't be started right now (max level, town-hall req, no sea…), or null. */
+  locked: string | null;
+}
+
+export interface UnitCostInfo {
+  cost: Resources;
+  /** Facility ('barracks' | 'harbor') that must exist to train it. */
+  facility: BuildingId;
+  available: boolean;
+}
+
+export interface MyCityView extends CityView {
+  buildings: Record<BuildingId, number>;
+  resources: Resources;
+  /** Per-hour production after game speed, for client-side interpolation. */
+  productionPerHour: Resources;
+  storageCap: number;
+  units: Record<UnitId, number>;
+  buildQueue: { building: BuildingId; toLevel: number; finishAt: number } | null;
+  trainQueue: { unit: UnitId; count: number; finishAt: number }[];
+  coastal: boolean;
+  /** Merchant Ships available to carry cargo across sea roads. */
+  merchantShips: number;
+  shipBuild: { count: number; finishAt: number } | null;
+  /** Goods one ship carries; cost to build one. */
+  shipCapacity: number;
+  shipCost: Resources;
+  /** Next-upgrade cost/time/eligibility per building, computed server-side. */
+  upgrades: Record<BuildingId, UpgradeInfo>;
+  /** Per-unit training cost (multiply by count client-side). */
+  unitCosts: Record<UnitId, UnitCostInfo>;
+}
+
+export interface NodeView {
+  id: string;
+  type: NodeType;
+  lat: number;
+  lng: number;
+  /** Production per hour once claimed (after game speed). */
+  perHour: number;
+  outpost: {
+    ownerId: string;
+    ownerName: string;
+    cityId: string;
+    cityName: string;
+    /** Still under construction if > now. */
+    readyAt: number;
+    stock: number;
+    roadLevel: number;
+    roadBuild: { level: number; finishAt: number } | null;
+  } | null;
+}
+
+export interface ArmyView {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  mission: 'attack' | 'return';
+  targetType: 'city' | 'outpost' | 'caravan' | 'road';
+  targetId: string;
+  path: PathPoint[];
+  departAt: number;
+  arriveAt: number;
+  /** Only present on your own armies. */
+  units?: Record<UnitId, number>;
+}
+
+export interface CaravanView {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  kind: 'harvest' | 'transfer' | 'tribute';
+  nodeId?: string;
+  path: PathPoint[];
+  departAt: number;
+  arriveAt: number;
+  /** Total goods carried — visible to everyone (worth raiding!). */
+  cargoTotal: number;
+  /** Total escorting troops — visible to everyone (a guarded caravan is risky to raid). */
+  escortTotal: number;
+  /** Exact cargo, owner only. */
+  cargo?: Resources;
+  /** Exact escort composition, owner only. */
+  escort?: Record<UnitId, number>;
+}
+
+/** A standing supply route that auto-ships resources between two of your cities. */
+export interface SupplyRouteView {
+  id: string;
+  fromCityId: string;
+  fromName: string;
+  toCityId: string;
+  toName: string;
+  cargo: Resources;
+  /** True while a shipment from this route is currently in transit. */
+  inFlight: boolean;
+}
+
+export interface LatLng {
+  lat: number;
+  lng: number;
+}
+
+export interface RoadView {
+  fromLat: number;
+  fromLng: number;
+  toLat: number;
+  toLng: number;
+  level: number;
+  /** true for a player-built city↔city road (vs. an outpost supply road). */
+  city?: boolean;
+  /** Present for city roads — lets others target them to raze. */
+  id?: string;
+  ownerId?: string;
+  ownerName?: string;
+  /** The road's actual route (player-drawn waypoints incl. both endpoints); draw this instead of a straight line. */
+  path?: LatLng[];
+  /** Per-segment water flag (length = path.length - 1); true legs are sea lanes. */
+  water?: boolean[];
+}
+
+/** A player-built road between two of your cities, for the management UI. */
+export interface CityRoadView {
+  id: string;
+  aCityId: string;
+  aName: string;
+  /** null for a connector road that ends at a junction on the network. */
+  bCityId: string | null;
+  bName: string;
+  level: number;
+  building: { level: number; finishAt: number } | null;
+  distanceKm: number;
+}
+
+export interface Report {
+  at: number;
+  text: string;
+}
+
+export interface NewCityInfo {
+  cost: Resources;
+  /** True if your capital currently holds the cost. */
+  affordable: boolean;
+  /** True once you've hit the city limit. */
+  atCap: boolean;
+  maxCities: number;
+}
+
+export interface StateMsg {
+  type: 'state';
+  now: number;
+  me: {
+    playerId: string;
+    name: string;
+    /** All cities you own; the capital is first. Empty until you found one. */
+    cities: MyCityView[];
+    capitalId: string | null;
+    /** Cost/eligibility to settle another city, or null before you have a capital. */
+    newCity: NewCityInfo | null;
+    /** Roads you've built between your cities (interconnections). */
+    cityRoads: CityRoadView[];
+    /** Standing supply routes that auto-ship between your cities. */
+    supplyRoutes: SupplyRouteView[];
+    reports: Report[];
+  };
+  world: {
+    cities: CityView[];
+    nodes: NodeView[];
+    armies: ArmyView[];
+    caravans: CaravanView[];
+    roads: RoadView[];
+    playerCount: number;
+  };
+}
+
+/**
+ * Incremental world update (Option A+ 2b): only entities whose content changed
+ * since this session's last push, plus ids that left the view/world. `me` is
+ * always included (bounded by the player's own assets). Roads change rarely and
+ * are sent whole (`roads` present) or omitted (unchanged).
+ */
+export interface DeltaMsg {
+  type: 'delta';
+  now: number;
+  me: StateMsg['me'];
+  playerCount: number;
+  upsert: {
+    cities?: CityView[];
+    nodes?: NodeView[];
+    armies?: ArmyView[];
+    caravans?: CaravanView[];
+  };
+  remove: {
+    cities?: string[];
+    nodes?: string[];
+    armies?: string[];
+    caravans?: string[];
+  };
+  roads?: RoadView[];
+}
+
+export type ServerMsg =
+  | { type: 'welcome'; playerId: string; name: string; email: string | null }
+  // Firebase token verified, but this account has no empire yet — client should
+  // prompt for a name and re-send `auth` with it.
+  | { type: 'needName' }
+  | { type: 'error'; message: string }
+  | StateMsg
+  | DeltaMsg;
+
+export type ClientMsg =
+  // A Firebase ID token identifies the player. `name` is only used the first
+  // time an account is seen, to christen its empire.
+  | { type: 'auth'; idToken: string; name?: string }
+  // Viewport subscription: the server only sends world entities inside this box
+  // (plus everything you own). Send whenever the map view changes.
+  | { type: 'view'; minLat: number; minLng: number; maxLat: number; maxLng: number }
+  | { type: 'found'; lat: number; lng: number; cityName: string }
+  // Actions target a specific city you own (cityId).
+  | { type: 'upgrade'; cityId: string; building: BuildingId }
+  | { type: 'train'; cityId: string; unit: UnitId; count: number }
+  // Build Merchant Ships at a Harbor to carry cargo across sea roads.
+  | { type: 'buildShips'; cityId: string; count: number }
+  | { type: 'outpost'; cityId: string; nodeId: string }
+  // Build/upgrade an outpost's supply road. Optional `path` routes it via chosen waypoints.
+  | { type: 'road'; nodeId: string; path?: LatLng[] }
+  // Ship resources from one of your cities to any city (own → transfer, other → tribute).
+  // Optional escort troops travel with the shipment and fight off raiders.
+  | {
+      type: 'ship';
+      fromCityId: string;
+      toCityId: string;
+      cargo: Partial<Resources>;
+      escort?: Partial<Record<UnitId, number>>;
+    }
+  // Build/upgrade a road between two of your cities to speed shipments.
+  // Optional `path` (waypoints incl. both city endpoints) routes the road; only used on first build.
+  | { type: 'cityRoad'; aCityId: string; bCityId: string; path?: LatLng[] }
+  // Cheap on-ramp: a short road from your city ending at a junction on an existing road.
+  | { type: 'roadConnect'; fromCityId: string; path: LatLng[] }
+  // Upgrade any of your city roads (incl. connectors) by id.
+  | { type: 'roadUpgrade'; roadId: string }
+  // Standing supply route: auto-ships `cargo` between your cities whenever the source has it.
+  | { type: 'routeCreate'; fromCityId: string; toCityId: string; cargo: Partial<Resources> }
+  | { type: 'routeCancel'; routeId: string }
+  | {
+      type: 'attack';
+      cityId: string;
+      targetType: 'city' | 'outpost' | 'caravan' | 'road';
+      targetId: string;
+      units: Partial<Record<UnitId, number>>;
+      /** For city attacks: raid (loot), sack (demolish), or conquer (take it). Default raid. */
+      intent?: 'raid' | 'sack' | 'conquer';
+    };
