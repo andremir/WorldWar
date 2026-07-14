@@ -2,6 +2,7 @@ import * as L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import './style.css';
 import { Net } from './net.ts';
+import { Soundtrack } from './music.ts';
 import {
   authErrorMessage,
   currentEmail,
@@ -13,6 +14,7 @@ import {
 } from './firebase.ts';
 import type { User } from 'firebase/auth';
 import type {
+  AdminStatsMsg,
   ArmyView,
   BuildingId,
   CaravanView,
@@ -204,7 +206,10 @@ function handleMessage(msg: ServerMsg) {
     pendingName = null;
     myPlayerId = msg.playerId;
     showGame(msg.name, msg.email);
+    $('#admin-btn').classList.toggle('hidden', !msg.isAdmin);
     sendView(); // subscribe the server to our current viewport
+  } else if (msg.type === 'adminStats') {
+    renderAdmin(msg);
   } else if (msg.type === 'needName') {
     // Authenticated, but this account has no empire yet — ask for a name.
     showNameForm();
@@ -385,6 +390,112 @@ function submitName() {
 
 $('#signout-link').addEventListener('click', () => logOut());
 $('#topbar-signout').addEventListener('click', () => logOut());
+
+// ---- soundtrack (generative, see music.ts) ----
+
+const music = new Soundtrack();
+let musicOn = localStorage.getItem('ww-music') !== '0'; // on by default
+
+function renderMusicBtn() {
+  const b = $('#music-btn');
+  b.textContent = musicOn ? '🎵' : '🔇';
+  b.title = musicOn ? 'Music: on (click to mute)' : 'Music: off (click to play)';
+  b.classList.toggle('muted', !musicOn);
+}
+renderMusicBtn();
+
+$('#music-btn').addEventListener('click', () => {
+  musicOn = !musicOn;
+  localStorage.setItem('ww-music', musicOn ? '1' : '0');
+  if (musicOn) music.start();
+  else music.stop();
+  renderMusicBtn();
+});
+
+// Browsers block audio until a user gesture — begin on the first one.
+function startMusicOnGesture() {
+  if (musicOn && !music.playing) music.start();
+  window.removeEventListener('pointerdown', startMusicOnGesture);
+  window.removeEventListener('keydown', startMusicOnGesture);
+}
+window.addEventListener('pointerdown', startMusicOnGesture);
+window.addEventListener('keydown', startMusicOnGesture);
+
+// ---- admin panel (usage stats; server-gated by ADMIN_EMAILS) ----
+
+let adminTimer: number | undefined;
+
+function openAdmin() {
+  $('#admin-overlay').classList.remove('hidden');
+  net.send({ type: 'adminStats' });
+  clearInterval(adminTimer);
+  adminTimer = window.setInterval(() => net.send({ type: 'adminStats' }), 5000);
+}
+
+function closeAdmin() {
+  $('#admin-overlay').classList.add('hidden');
+  clearInterval(adminTimer);
+}
+
+$('#admin-btn').addEventListener('click', openAdmin);
+$('#admin-close').addEventListener('click', closeAdmin);
+$('#admin-overlay').addEventListener('click', (e) => {
+  if (e.target === $('#admin-overlay')) closeAdmin();
+});
+
+/** "2h 5m" style total; whole minutes are enough for usage reporting. */
+function fmtOnline(ms: number): string {
+  const m = Math.floor(ms / 60_000);
+  if (m < 1) return '<1m';
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h ${m % 60}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+function fmtWhen(t: number | null): string {
+  if (!t) return '—';
+  const d = new Date(t);
+  const today = new Date().toDateString() === d.toDateString();
+  return today ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function renderAdmin(msg: AdminStatsMsg) {
+  const t = msg.totals;
+  $('#admin-totals').textContent =
+    `${t.players} empires · ${t.online} online · ${t.cities} cities · ${t.outposts} outposts · ` +
+    `${t.armies} armies · ${t.caravans} caravans · ${t.roads} roads`;
+  const rows = msg.players
+    .map((p) => {
+      const recent = p.sessions
+        .slice(-5)
+        .reverse()
+        .map((s) => `${fmtWhen(s.at)} · ${fmtOnline(s.durMs)}`)
+        .join('\n');
+      const online = p.online
+        ? `<span class="online">● online ${fmtOnline(p.currentSessionMs)}</span>`
+        : fmtWhen(p.lastSeenAt);
+      return `<tr>
+        <td>${escapeHtml(p.name)}</td>
+        <td class="dim">${escapeHtml(p.email ?? '—')}</td>
+        <td class="num">${p.cities}</td>
+        <td class="num">${p.logins}</td>
+        <td title="${escapeHtml(recent)}">${fmtWhen(p.lastLoginAt)}</td>
+        <td class="num">${fmtOnline(p.totalOnlineMs + p.currentSessionMs)}</td>
+        <td>${online}</td>
+        <td class="dim">${fmtWhen(p.createdAt)}</td>
+      </tr>`;
+    })
+    .join('');
+  $('#admin-body').innerHTML = `<table class="admin-table">
+    <thead><tr>
+      <th>Empire</th><th>Email</th><th>Cities</th><th>Logins</th>
+      <th title="Hover a row's last login for the 5 most recent sessions">Last login</th>
+      <th>Time played</th><th>Last seen</th><th>Joined</th>
+    </tr></thead>
+    <tbody>${rows}</tbody>
+  </table>`;
+}
 
 // ---- founding a city ----
 

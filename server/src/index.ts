@@ -3,12 +3,33 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import * as fsp from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { ClientMsg, ServerMsg, StateMsg } from '../../shared/types.ts';
+import type { AdminPlayerRow, ClientMsg, ServerMsg, StateMsg } from '../../shared/types.ts';
 import { BROADCAST_MS, GAME_SPEED, SAVE_MS, TICK_MS } from './defs.ts';
-import { Game, emptyWorld, type World } from './game.ts';
+import { Game, emptyStats, emptyWorld, type World } from './game.ts';
 import { verifyIdToken, type VerifiedUser } from './firebase.ts';
 import { inView, padView, parseViewport, pathInView, type Viewport } from './spatial.ts';
 import { Wal } from './wal.ts';
+
+// Deploy-specific settings (admin emails, …) live in server/.env — a KEY=VALUE
+// file that is gitignored, so nothing personal is committed. Real environment
+// variables take precedence over the file.
+try {
+  const envFile = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '.env'), 'utf8');
+  for (const line of envFile.split('\n')) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2];
+  }
+} catch {
+  /* no .env file — fine, plain environment variables still work */
+}
+
+/** Accounts (by verified sign-in email) allowed to query admin usage stats. */
+const ADMIN_EMAILS = new Set(
+  (process.env.ADMIN_EMAILS ?? '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean),
+);
 
 // Test-only escape hatch: when ALLOW_TEST_AUTH=1, a token of the form
 // "test:<uid>:<email>" is accepted without contacting Firebase, so the e2e
@@ -81,6 +102,8 @@ function loadWorld(): World {
           legacy.cityIds = legacy.cityId ? [legacy.cityId] : [];
           delete legacy.cityId;
         }
+        // Pre-admin-panel saves lack usage stats.
+        (p as { stats?: unknown }).stats ??= emptyStats();
       }
       console.log(
         `Loaded world: ${Object.keys(world.players).length} players, ${Object.keys(world.cities).length} cities`,
@@ -196,6 +219,10 @@ interface DeltaCache {
 interface Session {
   ws: WebSocket;
   playerId: string | null;
+  /** Verified sign-in email (from the ID token), used for the admin gate. */
+  email: string | null;
+  /** When this socket authenticated as its player — start of the session. */
+  loginAt: number | null;
   /** Map viewport this client is watching; null = whole world (legacy clients). */
   view: Viewport | null;
   /** null = next push must be a full snapshot (new session or view change). */
@@ -203,6 +230,71 @@ interface Session {
 }
 
 const sessions = new Set<Session>();
+
+/** Sessions kept per player for the admin report (most recent last). */
+const MAX_SESSION_HISTORY = 50;
+
+/** Close out a session's play-time bookkeeping (disconnect or identity switch). */
+function endSession(session: Session, now: number) {
+  const player = session.playerId ? game.world.players[session.playerId] : null;
+  if (player && session.loginAt !== null) {
+    const durMs = Math.max(0, now - session.loginAt);
+    player.stats.totalOnlineMs += durMs;
+    player.stats.sessions.push({ at: session.loginAt, durMs });
+    if (player.stats.sessions.length > MAX_SESSION_HISTORY) {
+      player.stats.sessions.splice(0, player.stats.sessions.length - MAX_SESSION_HISTORY);
+    }
+    player.stats.lastSeenAt = now;
+  }
+  session.loginAt = null;
+}
+
+/** Build the admin usage report (totals + one row per player). */
+function adminStats(now: number): ServerMsg {
+  const w = game.world;
+  const liveByPlayer = new Map<string, number>(); // playerId → session start
+  for (const s of sessions) {
+    if (s.playerId && s.loginAt !== null) {
+      const prev = liveByPlayer.get(s.playerId);
+      liveByPlayer.set(s.playerId, prev === undefined ? s.loginAt : Math.min(prev, s.loginAt));
+    }
+  }
+  const players: AdminPlayerRow[] = Object.values(w.players).map((p) => {
+    const liveSince = liveByPlayer.get(p.id);
+    return {
+      id: p.id,
+      name: p.name,
+      email: p.email,
+      createdAt: p.createdAt,
+      cities: p.cityIds.length,
+      logins: p.stats.logins,
+      lastLoginAt: p.stats.lastLoginAt,
+      lastSeenAt: liveSince !== undefined ? now : p.stats.lastSeenAt,
+      totalOnlineMs: p.stats.totalOnlineMs,
+      online: liveSince !== undefined,
+      currentSessionMs: liveSince !== undefined ? now - liveSince : 0,
+      sessions: p.stats.sessions.slice(-10),
+    };
+  });
+  // Online empires first, then most recently seen.
+  players.sort((a, b) =>
+    a.online !== b.online ? (a.online ? -1 : 1) : (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0),
+  );
+  return {
+    type: 'adminStats',
+    now,
+    totals: {
+      players: players.length,
+      online: liveByPlayer.size,
+      cities: Object.keys(w.cities).length,
+      outposts: Object.values(w.nodes).filter((n) => n.outpost).length,
+      armies: Object.keys(w.armies).length,
+      caravans: Object.keys(w.caravans).length,
+      roads: Object.keys(w.cityRoads).length,
+    },
+    players,
+  };
+}
 
 function send(ws: WebSocket, msg: ServerMsg) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
@@ -406,7 +498,7 @@ function broadcast() {
 const wss = new WebSocketServer({ port: PORT });
 
 wss.on('connection', (ws) => {
-  const session: Session = { ws, playerId: null, view: null, cache: null };
+  const session: Session = { ws, playerId: null, email: null, loginAt: null, view: null, cache: null };
   sessions.add(session);
 
   ws.on('message', async (raw) => {
@@ -443,9 +535,19 @@ wss.on('connection', (ws) => {
           } else if (user.email && player.email !== user.email) {
             player.email = user.email;
           }
+          session.email = user.email;
+          // Token refreshes re-auth the same socket (~hourly) — only a genuinely
+          // new identity on this socket counts as a login.
+          if (session.playerId !== player.id) {
+            if (session.playerId) endSession(session, now); // switched accounts mid-socket
+            player.stats.logins++;
+            player.stats.lastLoginAt = now;
+            session.loginAt = now;
+          }
           session.playerId = player.id;
           session.cache = null; // fresh identity → full snapshot next
-          send(ws, { type: 'welcome', playerId: player.id, name: player.name, email: player.email });
+          const isAdmin = !!user.email && ADMIN_EMAILS.has(user.email.toLowerCase());
+          send(ws, { type: 'welcome', playerId: player.id, name: player.name, email: player.email, isAdmin });
           pushState(session, now);
           break;
         }
@@ -457,10 +559,19 @@ wss.on('connection', (ws) => {
           pushState(session, now); // reveal the new area immediately
           break;
         }
+        case 'adminStats': {
+          if (!session.playerId) throw new Error('Sign in first.');
+          if (!session.email || !ADMIN_EMAILS.has(session.email.toLowerCase())) {
+            throw new Error('Not authorized.');
+          }
+          send(ws, adminStats(now));
+          break;
+        }
         default: {
           if (!session.playerId) throw new Error('Sign in first.');
           const player = game.world.players[session.playerId];
           if (!player) throw new Error('Unknown player.');
+          player.stats.lastSeenAt = now;
           applyAction(player.id, msg, now);
           // The action succeeded — journal it so a crash can replay it.
           wal.append({ k: 'act', q: ++game.world.walSeq, t: now, p: player.id, m: msg });
@@ -475,8 +586,14 @@ wss.on('connection', (ws) => {
     }
   });
 
-  ws.on('close', () => sessions.delete(session));
-  ws.on('error', () => sessions.delete(session));
+  ws.on('close', () => {
+    endSession(session, Date.now());
+    sessions.delete(session);
+  });
+  ws.on('error', () => {
+    endSession(session, Date.now());
+    sessions.delete(session);
+  });
 });
 
 // Perf instrumentation (METRICS=1): tick/broadcast p95 printed every 10 s.
@@ -508,6 +625,8 @@ if (METRICS) {
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
+    const now = Date.now();
+    for (const s of sessions) endSession(s, now); // bank live play time
     saveWorldSync(game.world);
     console.log('World saved. Bye.');
     process.exit(0);

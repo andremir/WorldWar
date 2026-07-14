@@ -86,6 +86,24 @@ export interface Player {
   cityIds: string[];
   reports: Report[];
   createdAt: number;
+  /** Usage stats for the admin panel (best-effort: not WAL-journaled). */
+  stats: PlayerStats;
+}
+
+export interface PlayerStats {
+  /** Completed sign-ins (a socket authenticating as this player). */
+  logins: number;
+  lastLoginAt: number | null;
+  /** Last action or disconnect — "when were they last active". */
+  lastSeenAt: number | null;
+  /** Total connected time across ended sessions, ms. */
+  totalOnlineMs: number;
+  /** Most recent ended sessions, newest last (capped). */
+  sessions: { at: number; durMs: number }[];
+}
+
+export function emptyStats(): PlayerStats {
+  return { logins: 0, lastLoginAt: null, lastSeenAt: null, totalOnlineMs: 0, sessions: [] };
 }
 
 export interface City {
@@ -370,6 +388,7 @@ export class Game {
       cityIds: [],
       reports: [],
       createdAt: Date.now(),
+      stats: emptyStats(),
     };
     this.world.players[id] = player;
     this.uidIndex.set(uid, id);

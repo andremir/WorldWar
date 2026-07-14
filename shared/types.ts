@@ -275,8 +275,44 @@ export interface DeltaMsg {
   roads?: RoadView[];
 }
 
+/** One player's row in the admin usage report. */
+export interface AdminPlayerRow {
+  id: string;
+  name: string;
+  email: string | null;
+  createdAt: number;
+  cities: number;
+  logins: number;
+  lastLoginAt: number | null;
+  lastSeenAt: number | null;
+  /** Total time connected across ended sessions, ms (excludes the live session). */
+  totalOnlineMs: number;
+  online: boolean;
+  /** Duration of the current session if online, else 0. */
+  currentSessionMs: number;
+  /** Most recent ended sessions, newest last. */
+  sessions: { at: number; durMs: number }[];
+}
+
+/** Usage stats for admins (accounts listed in the server's ADMIN_EMAILS). */
+export interface AdminStatsMsg {
+  type: 'adminStats';
+  now: number;
+  totals: {
+    players: number;
+    online: number;
+    cities: number;
+    outposts: number;
+    armies: number;
+    caravans: number;
+    roads: number;
+  };
+  players: AdminPlayerRow[];
+}
+
 export type ServerMsg =
-  | { type: 'welcome'; playerId: string; name: string; email: string | null }
+  | { type: 'welcome'; playerId: string; name: string; email: string | null; isAdmin?: boolean }
+  | AdminStatsMsg
   // Firebase token verified, but this account has no empire yet — client should
   // prompt for a name and re-send `auth` with it.
   | { type: 'needName' }
@@ -291,6 +327,8 @@ export type ClientMsg =
   // Viewport subscription: the server only sends world entities inside this box
   // (plus everything you own). Send whenever the map view changes.
   | { type: 'view'; minLat: number; minLng: number; maxLat: number; maxLng: number }
+  // Request the usage report; the server answers admins with `adminStats`.
+  | { type: 'adminStats' }
   | { type: 'found'; lat: number; lng: number; cityName: string }
   // Actions target a specific city you own (cityId).
   | { type: 'upgrade'; cityId: string; building: BuildingId }

@@ -42,6 +42,9 @@ Firebase project: **`worldwar-game-0276`** (Email/Password and Google providers 
 | `WORLD_FILE` | `data/world.json` | Where the world is persisted (every 30 s and on shutdown). |
 | `FIREBASE_PROJECT_ID` | `worldwar-game-0276` | Firebase project whose ID tokens the server trusts. |
 | `ALLOW_TEST_AUTH` | _(unset)_ | When `1`, accept `test:<uid>:<email>` tokens without Firebase. **Tests only** — never in production. |
+| `ADMIN_EMAILS` | _(unset)_ | Comma-separated sign-in emails allowed to open the **🛠 Admin panel** (per-player usage stats: logins, when, session time, online now). |
+
+Deploy-specific values can live in `server/.env` (KEY=VALUE lines, gitignored — copy `server/.env.example`); real environment variables take precedence.
 
 ## The world model
 
@@ -63,6 +66,7 @@ The server builds a **0.25° land/water grid of the real Earth** at boot from Na
 - **Standing supply routes** 🔁: set up a link once and it auto-ships the configured cargo between two of your cities on repeat (one shipment in flight at a time). Stop it any time.
 - **Attackable roads** 🧨: an enemy's interconnection road can be razed — click it on the map and march an army to it. Catapults level it in one hit; other troops knock it down a grade. Razing strips the shipment speed bonus, so cutting supply lines is a tactic.
 - **Escorts** 🛡: send troops along with any shipment. If a raider attacks, the escort fights — a strong enough guard destroys the raiders and the goods get through; too weak and the raiders take losses but plunder the cargo. Escort size is visible to would-be raiders (composition isn't). A transfer's escort reinforces the destination city (a way to relocate troops); a tribute's escort marches home.
+- **Soundtrack** 🎵: an ambient orchestral score — slow modal chord pads, plucked melody, war drums, wind — **generated live with the Web Audio API** (no audio files, nothing copyrighted). Toggle it with the 🎵 button in the top bar; the preference is remembered.
 - **Combat & conquest**: attack vs defense power, walls +10%/level, catapults breach walls. When you win a city assault you choose the **intent**: **Raid** (loot + wreck the garrison, city survives), **Sack** (catapults demolish its buildings — a lasting setback), or **Conquer** (catapults must first batter the walls to 0, and you need a free empire slot — the city then becomes **yours**; a player who loses their last city is driven from the map and must found a new capital). Everyone sees army/caravan movements; only owners see the contents.
 
 ## Architecture
@@ -92,7 +96,7 @@ Key server principles already in place for scale:
 ```bash
 cd server
 rm -f data/test-world.json data/test-wal.log data/test-wal.log.prev   # e2e needs a fresh world
-PORT=3999 GAME_SPEED=100000 ALLOW_TEST_AUTH=1 WORLD_FILE=data/test-world.json WAL_FILE=data/test-wal.log npx tsx src/index.ts &
+PORT=3999 GAME_SPEED=100000 ALLOW_TEST_AUTH=1 ADMIN_EMAILS=admin@test.com WORLD_FILE=data/test-world.json WAL_FILE=data/test-wal.log npx tsx src/index.ts &
 npx tsx test/routing.ts   # road-network router unit tests (reuse, hubs, junctions)
 node test/e2e.mjs    # ~57 checks: auth, economy, supply chain, drawn-path roads, capture, naval + amphibious war, multi-city, transfers/tribute, supply routes, escorts, road-razing, sea trade, conquest, viewport IM
 node test/wal.mjs    # crash recovery: SIGKILL the server mid-game, restart, verify zero lost actions + deterministic replay

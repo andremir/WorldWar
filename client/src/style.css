@@ -445,10 +445,10 @@ input[type='text'] {
   gap: 10px;
 }
 
-.google-btn .g {
-  font-weight: 700;
-  color: #4285f4;
-  font-family: 'Product Sans', Arial, sans-serif;
+.google-btn .g-logo {
+  width: 18px;
+  height: 18px;
+  flex: none;
 }
 
 .divider {
@@ -584,7 +584,8 @@ input[type='text'] {
 }
 
 .leaflet-container {
-  background: #0b2740;
+  /* Matches the brightened sea tiles (see .leaflet-tile-pane filter). */
+  background: #1d2b3f;
 }
 
 .popup-attack {
@@ -616,4 +617,132 @@ input[type='text'] {
 
 .popup-attack .intent input {
   margin: 0;
+}
+
+/* ---- admin panel ---- */
+
+#admin-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2500;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.admin-card {
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  width: min(940px, 94vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  padding: 14px 16px;
+}
+
+.admin-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.admin-head h2 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--accent);
+}
+
+.admin-head .spacer {
+  flex: 1;
+}
+
+.admin-head button.link {
+  background: none;
+  border: none;
+  color: var(--dim);
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.admin-head button.link:hover {
+  color: var(--text);
+}
+
+#admin-body {
+  overflow: auto;
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.admin-table th,
+.admin-table td {
+  text-align: left;
+  padding: 6px 10px 6px 0;
+  border-bottom: 1px solid var(--panel-border);
+  white-space: nowrap;
+}
+
+.admin-table th {
+  color: var(--dim);
+  font-weight: 600;
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+}
+
+.admin-table td.num {
+  text-align: right;
+  padding-right: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-table .online {
+  color: #7bd88f;
+}
+
+#topbar #admin-btn {
+  background: none;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 3px 8px;
+}
+
+#topbar #admin-btn:hover {
+  border-color: var(--accent);
+}
+
+/* ---- music toggle ---- */
+
+#topbar #music-btn {
+  background: none;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13px;
+  padding: 2px 8px;
+}
+
+#topbar #music-btn:hover {
+  border-color: var(--accent);
+}
+
+#topbar #music-btn.muted {
+  opacity: 0.55;
+}
+
+/* Lift the dark basemap so land, borders and labels stay readable
+   under the dark theme (tiles are near-black out of the box). */
+.leaflet-tile-pane {
+  filter: brightness(1.7) contrast(1.05) saturate(1.15);
 }

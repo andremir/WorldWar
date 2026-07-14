@@ -1,6 +1,6 @@
 // End-to-end smoke test: auth, economy, outposts, caravans, naval rules,
 // multi-city expansion, and war. Run against a fresh server:
-//   PORT=3999 GAME_SPEED=100000 ALLOW_TEST_AUTH=1 WORLD_FILE=data/test-world.json npx tsx src/index.ts
+//   PORT=3999 GAME_SPEED=100000 ALLOW_TEST_AUTH=1 ADMIN_EMAILS=admin@test.com WORLD_FILE=data/test-world.json WAL_FILE=data/test-wal.log npx tsx src/index.ts
 import WebSocket from 'ws';
 
 const URL = 'ws://localhost:3999';
@@ -465,6 +465,45 @@ const rookie = await new Promise((resolve, reject) => {
   setTimeout(() => reject(new Error('rookie timeout')), 5000);
 });
 check(rookie.needName === true, 'new account with no name is prompted to name its empire');
+
+// ---- Admin usage stats (server must run with ADMIN_EMAILS=admin@test.com) ----
+send(alice2, { type: 'adminStats' });
+await sleep(500);
+check(alice2.errors.some((e) => e.includes('Not authorized')), 'non-admin is refused adminStats');
+
+const admin = await connect('Admin', 'admin'); // test:admin:admin@test.com
+const statsMsg = await new Promise((resolve, reject) => {
+  admin.ws.on('message', (raw) => {
+    const m = JSON.parse(raw.toString());
+    if (m.type === 'adminStats') resolve(m);
+  });
+  send(admin, { type: 'adminStats' });
+  setTimeout(() => reject(new Error('adminStats timeout — is ADMIN_EMAILS=admin@test.com set on the server?')), 5000);
+});
+check(statsMsg.totals.players >= 5 && statsMsg.totals.cities >= 5, 'admin totals cover the world');
+check(statsMsg.totals.online >= 1, 'admin totals count online players');
+const aliceRow = statsMsg.players.find((p) => p.name === 'Alice');
+check(!!aliceRow && aliceRow.email === 'alice@test.com', 'admin sees player emails');
+check(aliceRow.logins >= 2, `login count tracks reconnects (Alice: ${aliceRow?.logins})`);
+check(aliceRow.online === true && aliceRow.currentSessionMs >= 0, 'admin sees who is online now');
+check(aliceRow.cities === 3, 'admin row counts cities');
+const adminRow = statsMsg.players.find((p) => p.name === 'Admin');
+check(adminRow?.lastLoginAt > 0 && adminRow?.online === true, 'fresh login stamped with time + online');
+// Disconnect Alice: her session duration should be banked into totalOnlineMs.
+alice2.ws.close();
+await sleep(500);
+const statsMsg2 = await new Promise((resolve, reject) => {
+  const onMsg = (raw) => {
+    const m = JSON.parse(raw.toString());
+    if (m.type === 'adminStats') { admin.ws.off('message', onMsg); resolve(m); }
+  };
+  admin.ws.on('message', onMsg);
+  send(admin, { type: 'adminStats' });
+  setTimeout(() => reject(new Error('adminStats refresh timeout')), 5000);
+});
+const aliceRow2 = statsMsg2.players.find((p) => p.name === 'Alice');
+check(aliceRow2.online === false, 'disconnect marks the player offline');
+check(aliceRow2.totalOnlineMs > 0 && aliceRow2.sessions.length >= 1, 'session duration banked on disconnect');
 
 console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);
