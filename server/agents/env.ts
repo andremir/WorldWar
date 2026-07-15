@@ -213,6 +213,7 @@ export class WorldWarEnv {
           {
             k: 'step',
             t: Date.now(),
+            gn: obs[i].now, // server clock — shared timeline with WAL/ledger/acts
             i,
             p: obs[i].playerId,
             n: this.steps,

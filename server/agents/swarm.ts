@@ -125,6 +125,7 @@ async function spawnAgent(i: number) {
           {
             k: 'decision',
             t: Date.now(),
+            gn: obs.now, // server clock — shared timeline with WAL/ledger/acts
             p: obs.playerId,
             pol: handle.gs ? `goals:${handle.gs.goal.kind}` : `persona:${personaName}`,
             o: r3(encodeObs(obs)),

@@ -428,6 +428,7 @@ function withTrajectory(policy: Policy): Policy {
         {
           k: 'decision',
           t: Date.now(),
+          gn: obs.now, // server clock — the ONE timeline all records share
           p: obs.playerId,
           pol: policy.name,
           o: r3(encodeObs(obs)),
