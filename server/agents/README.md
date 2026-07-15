@@ -1,0 +1,82 @@
+# WorldWar AI Agents — load testing & game research
+
+Everything here talks to the server over the normal WebSocket protocol using
+test tokens, so the target server must run with `ALLOW_TEST_AUTH=1` (never in
+production). Run all commands from `server/`.
+
+## The tiers
+
+| Tier | What | Cost | Scale |
+|---|---|---|---|
+| 1 | `test/bots.mjs` — scripted bots | free | thousands |
+| 2 | **persona swarm** — rule-based Farmer/Trader/Warlord/Turtle | free | thousands |
+| 3 | **LLM strategists** — Claude sets goals, personas execute | ~$0.05–0.10 / agent-hour | tens–hundreds |
+| 4 | **WorldWarEnv** — Gym-style env for self-play / RL studies | free | per-episode |
+
+## Files
+
+- `client.ts` — **Agent SDK**: headless client (`AgentClient.connect → observe()/act()`); `act()` resolves on the first server response, so its `rttMs` is the action-feedback latency.
+- `personas.ts` — the four rule policies (they found cities, claim nodes, build roads, trade, raid, and answer diplomacy per personality).
+- `swarm.ts` — **user-limit ramp harness**:
+  ```bash
+  npx tsx agents/swarm.ts --url ws://localhost:3999 --ramp 250,500,1000 --stage 40
+  ```
+  Measures per stage: action RTT p50/p95, publication staleness, error rate. Gate: RTT p95 ≤ 2 s and errors ≤ 10%. Results → console + `agents/results/*.json` + MLflow.
+- `strategist.ts` / `strategists.ts` — **Tier 3**:
+  ```bash
+  ANTHROPIC_API_KEY=sk-... npx tsx agents/strategists.ts --n 8 --decide 120
+  npx tsx agents/strategists.ts --n 8 --dry     # no API key: random goals
+  ```
+  One small Haiku call per agent per `--decide` seconds (rules prompt cached); personas execute the chosen stance (expand / trade / raid+target / defend) every `--step` seconds.
+- `env.ts` — **WorldWarEnv**: `reset()/step(actions) → { obs, rewards, done }`. Spawns a dedicated throwaway server per episode (own world + WAL, high game speed), auto-founds spread-out capitals, delta rewards from configurable weights (resources/cities/outposts/units/survival).
+- `tournament.ts` — self-play: personas fight over fresh worlds, leaderboard + MLflow:
+  ```bash
+  npx tsx agents/tournament.ts --episodes 5 --steps 60
+  ```
+- `export-episode.mjs` — episode dataset: the WAL **is** the action log (deterministic replay thanks to the seeded RNG):
+  ```bash
+  node agents/export-episode.mjs <world.json> <wal.log> episode.jsonl
+  ```
+- `mlflow.ts` — MLflow tracking over REST (no Python in the repo). Start a tracker and everything logs automatically:
+  ```bash
+  mlflow server --host 127.0.0.1 --port 5005 --backend-store-uri sqlite:///mlflow.db
+  MLFLOW_TRACKING_URI=http://127.0.0.1:5005 npx tsx agents/swarm.ts ...
+  ```
+  Experiments: `worldwar-swarm` (ramp metrics per stage) and `worldwar-tournament` (reward curves + finals per episode). Without a tracker everything still runs (one notice, then no-ops).
+
+## Measured (M-series laptop, 6 gateways, GAME_SPEED=1000)
+
+| Persona agents | founded | actions/40s | RTT p50 / p95 | gate |
+|---|---|---|---|---|
+| 250 | 250 | 1,564 | 2 / 4 ms | PASS |
+| 500 | 500 | 2,754 | 2 / 4 ms | PASS |
+| 1,000 | 996 | 5,182 | 2 / 135 ms | PASS |
+
+Past ~1–2k agents the *generator* machine becomes the bottleneck — run the swarm
+from a second machine (`--url ws://<server>:3001`) for honest bigger numbers.
+
+## Goal-driven agents (`goals.ts`)
+
+Rule-based agents can carry explicit objectives — `colonies(n)`, `treasury(gold)`,
+`outposts(n)`, `vassals(n)` (extortion), `region(name, share)` (**geographical
+hegemony** over a named region: Iberia, Anatolia, Maghreb… — the planner settles
+inside it and SACKS the regional leader once it has catapults), `hegemon(radius)`,
+`pacifist(hold)`. On completion the **ladder** assigns the next, harder rung
+(`nextGoal`), so long runs keep every agent motivated. The `opportunist` trait
+accepts truces while weak and breaks them when strong (public oathbreaker mark —
+betrayal economics in the data).
+
+`swarm.ts --mode goals|instinct|mixed` runs the comparison study and reports
+per-goal completion rates + median times, betrayals, and goal-vs-instinct wealth.
+A dedicated **observer** client watches the whole world and streams world-level
+science every 30 s: total cities, empire count, **Gini coefficient** (inequality /
+oligopoly), armies in flight (war intensity), plus land-scarcity (`land_fails`)
+and treasury-gate (`wealth_gated`) rejection counters.
+
+## Research ideas this unlocks
+
+- Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?
+- Diplomacy studies: truce honoring vs. betrayal rates by persona/LLM personality (oathbreaker marks are in the data).
+- Economy balance: which resource binds first; tribute-racket equilibria.
+- Map fairness: reward by spawn region across many episodes.
+- Imitation/RL: train policies on exported episodes; evaluate in `WorldWarEnv` against the persona baselines.

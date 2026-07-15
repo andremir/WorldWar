@@ -1,0 +1,427 @@
+/**
+ * Gateway process (Option A+ 2c).
+ *
+ * Owns client WebSockets so the sim process doesn't have to: terminates
+ * connections handed over by the primary (raw TCP sockets via fork IPC),
+ * verifies Firebase ID tokens, and does ALL per-session work — viewport
+ * filtering, owner masking, delta diffing, JSON serialization. The sim only
+ * sees logins, actions, and one world publication every broadcast tick.
+ *
+ * Never imports game.ts/landgrid.ts — gateways must boot instantly and stay
+ * ignorant of game rules.
+ */
+import http from 'node:http';
+import type { Socket } from 'node:net';
+import { WebSocketServer, WebSocket } from 'ws';
+import type {
+  ArmyView,
+  CaravanView,
+  CityView,
+  ClientMsg,
+  NodeView,
+  RoadView,
+  ServerMsg,
+  StateMsg,
+} from '../../shared/types.ts';
+import type { GwToSim, MeBlock, Pub, SimToGw } from './protocol.ts';
+import { maskArmy, maskCaravan } from './views.ts';
+import { inView, padView, parseViewport, pathInView, type Viewport } from './spatial.ts';
+import { verifyIdToken, type VerifiedUser } from './firebase.ts';
+
+const GW_ID = process.env.WW_GW_ID ?? '0';
+const ALLOW_TEST_AUTH = process.env.ALLOW_TEST_AUTH === '1';
+const ADMIN_EMAILS = new Set(
+  (process.env.ADMIN_EMAILS ?? '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean),
+);
+
+async function verify(idToken: string): Promise<VerifiedUser> {
+  if (ALLOW_TEST_AUTH && idToken.startsWith('test:')) {
+    const [, uid, email] = idToken.split(':');
+    if (!uid) throw new Error('Bad test token.');
+    return { uid, email: email ?? null, name: null };
+  }
+  return verifyIdToken(idToken);
+}
+
+const isAdminEmail = (email: string | null) => !!email && ADMIN_EMAILS.has(email.toLowerCase());
+
+// ---- sim IPC ----
+
+let reqSeq = 0;
+const pending = new Map<number, (res: SimToGw) => void>();
+
+function ask<T extends SimToGw>(msg: GwToSim & { reqId: number }): Promise<T> {
+  return new Promise((resolve, reject) => {
+    pending.set(msg.reqId, resolve as (res: SimToGw) => void);
+    process.send!(msg);
+    setTimeout(() => {
+      if (pending.delete(msg.reqId)) reject(new Error('Server is busy — try again.'));
+    }, 15_000);
+  });
+}
+
+const tell = (msg: GwToSim) => process.send!(msg);
+
+// ---- world mirror (latest publication, merged with actor updates) ----
+
+const mirror = {
+  now: 0,
+  playerCount: 0,
+  cities: new Map<string, CityView>(),
+  nodes: new Map<string, NodeView>(),
+  armies: new Map<string, ArmyView>(),
+  caravans: new Map<string, CaravanView>(),
+  roads: [] as RoadView[],
+  me: new Map<string, MeBlock>(),
+};
+
+function applyPub(pub: Pub) {
+  mirror.now = pub.now;
+  mirror.playerCount = pub.playerCount;
+  mirror.cities = new Map(pub.world.cities.map((c) => [c.id, c]));
+  mirror.nodes = new Map(pub.world.nodes.map((n) => [n.id, n]));
+  mirror.armies = new Map(pub.world.armies.map((a) => [a.id, a]));
+  mirror.caravans = new Map(pub.world.caravans.map((v) => [v.id, v]));
+  mirror.roads = pub.world.roads;
+  mirror.me = new Map(Object.entries(pub.me));
+  for (const s of sessions) {
+    if (!s.playerId) continue;
+    const me = mirror.me.get(s.playerId);
+    if (me) s.me = me;
+    pushState(s, pub.now);
+  }
+}
+
+// ---- sessions ----
+
+interface DeltaCache {
+  cities: Map<string, number>;
+  nodes: Map<string, number>;
+  armies: Map<string, number>;
+  caravans: Map<string, number>;
+  roadsHash: number;
+}
+
+interface Session {
+  ws: WebSocket;
+  sid: string;
+  uid: string | null;
+  playerId: string | null;
+  email: string | null;
+  playerName: string;
+  view: Viewport | null;
+  /** null = next push must be a full snapshot (new identity or view change). */
+  cache: DeltaCache | null;
+  me: MeBlock | null;
+}
+
+const sessions = new Set<Session>();
+let sidSeq = 0;
+
+function send(ws: WebSocket, msg: ServerMsg) {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+
+/** FNV-1a over an entity view's JSON — cheap content fingerprint for diffing. */
+function hashView(view: unknown): number {
+  const s = JSON.stringify(view);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function diffClass<T extends { id: string }>(
+  views: T[],
+  cached: Map<string, number>,
+): { upsert: T[]; remove: string[] } {
+  const upsert: T[] = [];
+  const seen = new Set<string>();
+  for (const v of views) {
+    seen.add(v.id);
+    const h = hashView(v);
+    if (cached.get(v.id) !== h) {
+      upsert.push(v);
+      cached.set(v.id, h);
+    }
+  }
+  const remove: string[] = [];
+  for (const id of cached.keys()) {
+    if (!seen.has(id)) {
+      remove.push(id);
+      cached.delete(id);
+    }
+  }
+  return { upsert, remove };
+}
+
+/**
+ * Interest management, moved off the sim: with a viewport set, the world
+ * payload contains only entities inside the (padded) view — plus everything
+ * the player owns, so their empire stays fully visible/manageable.
+ */
+function buildState(session: Session, now: number): StateMsg {
+  const pid = session.playerId!;
+  const v = session.view ? padView(session.view) : null;
+
+  const cities: CityView[] = [];
+  for (const c of mirror.cities.values()) {
+    if (!v || c.ownerId === pid || inView(c.lat, c.lng, v)) cities.push(c);
+  }
+  const nodes: NodeView[] = [];
+  for (const n of mirror.nodes.values()) {
+    // Owned outposts always (the sidebar lists them), even off-view.
+    if (!v || n.outpost?.ownerId === pid || inView(n.lat, n.lng, v)) nodes.push(n);
+  }
+  const armies: ArmyView[] = [];
+  for (const a of mirror.armies.values()) {
+    if (!v || a.ownerId === pid || pathInView(a.path, v)) armies.push(maskArmy(a, pid));
+  }
+  const caravans: CaravanView[] = [];
+  for (const c of mirror.caravans.values()) {
+    if (!v || c.ownerId === pid || pathInView(c.path, v)) caravans.push(maskCaravan(c, pid));
+  }
+  const roads = !v
+    ? mirror.roads
+    : mirror.roads.filter(
+        (r) =>
+          r.ownerId === pid ||
+          pathInView(
+            r.path ?? [
+              { lat: r.fromLat, lng: r.fromLng },
+              { lat: r.toLat, lng: r.toLng },
+            ],
+            v,
+          ),
+      );
+
+  const me: MeBlock = session.me ?? {
+    playerId: pid,
+    name: session.playerName,
+    cities: [],
+    capitalId: null,
+    newCity: null,
+    cityRoads: [],
+    supplyRoutes: [],
+    diplo: { relations: [], incoming: [], outgoing: [], oathbreakerUntil: 0 },
+    reports: [],
+  };
+
+  return {
+    type: 'state',
+    now,
+    me,
+    world: { cities, nodes, armies, caravans, roads, playerCount: mirror.playerCount },
+  };
+}
+
+function pushState(session: Session, now = Date.now()) {
+  if (!session.playerId) return;
+  const full = buildState(session, now);
+
+  if (!session.cache) {
+    const cache: DeltaCache = {
+      cities: new Map(),
+      nodes: new Map(),
+      armies: new Map(),
+      caravans: new Map(),
+      roadsHash: hashView(full.world.roads),
+    };
+    for (const c of full.world.cities) cache.cities.set(c.id, hashView(c));
+    for (const n of full.world.nodes) cache.nodes.set(n.id, hashView(n));
+    for (const a of full.world.armies) cache.armies.set(a.id, hashView(a));
+    for (const v of full.world.caravans) cache.caravans.set(v.id, hashView(v));
+    session.cache = cache;
+    send(session.ws, full);
+    return;
+  }
+
+  const c = session.cache;
+  const cities = diffClass(full.world.cities, c.cities);
+  const nodes = diffClass(full.world.nodes, c.nodes);
+  const armies = diffClass(full.world.armies, c.armies);
+  const caravans = diffClass(full.world.caravans, c.caravans);
+  const roadsHash = hashView(full.world.roads);
+  const roadsChanged = roadsHash !== c.roadsHash;
+  c.roadsHash = roadsHash;
+
+  send(session.ws, {
+    type: 'delta',
+    now,
+    me: full.me,
+    playerCount: full.world.playerCount,
+    upsert: {
+      ...(cities.upsert.length ? { cities: cities.upsert } : {}),
+      ...(nodes.upsert.length ? { nodes: nodes.upsert } : {}),
+      ...(armies.upsert.length ? { armies: armies.upsert } : {}),
+      ...(caravans.upsert.length ? { caravans: caravans.upsert } : {}),
+    },
+    remove: {
+      ...(cities.remove.length ? { cities: cities.remove } : {}),
+      ...(nodes.remove.length ? { nodes: nodes.remove } : {}),
+      ...(armies.remove.length ? { armies: armies.remove } : {}),
+      ...(caravans.remove.length ? { caravans: caravans.remove } : {}),
+    },
+    ...(roadsChanged ? { roads: full.world.roads } : {}),
+  });
+}
+
+// ---- client message handling ----
+
+async function handleAuth(session: Session, msg: { idToken?: unknown; name?: unknown }) {
+  let user: VerifiedUser;
+  try {
+    user = await verify(String(msg.idToken ?? ''));
+  } catch {
+    throw new Error('Sign-in failed or expired. Please sign in again.');
+  }
+
+  // Token refreshes re-auth the same socket (~hourly) — no new login, just a
+  // fresh welcome + snapshot, matching the pre-split behavior.
+  if (session.uid === user.uid && session.playerId) {
+    session.cache = null;
+    send(session.ws, {
+      type: 'welcome',
+      playerId: session.playerId,
+      name: session.playerName,
+      email: session.email,
+      isAdmin: isAdminEmail(session.email),
+    });
+    pushState(session);
+    return;
+  }
+
+  if (session.playerId) tell({ t: 'sessionEnd', sid: session.sid }); // switched accounts mid-socket
+
+  const rawName = String(msg.name ?? user.name ?? '').trim().slice(0, 20);
+  const res = await ask<Extract<SimToGw, { t: 'loginRes' }>>({
+    t: 'login',
+    reqId: ++reqSeq,
+    sid: session.sid,
+    uid: user.uid,
+    email: user.email,
+    name: rawName || null,
+  });
+  if (!res.ok) {
+    if (res.needName) return send(session.ws, { type: 'needName' });
+    throw new Error(res.error ?? 'Sign-in failed.');
+  }
+  session.uid = user.uid;
+  session.playerId = res.playerId!;
+  session.email = res.email ?? user.email;
+  session.playerName = res.name ?? '???';
+  session.me = res.me ?? null;
+  session.cache = null;
+  send(session.ws, {
+    type: 'welcome',
+    playerId: session.playerId,
+    name: session.playerName,
+    email: session.email,
+    isAdmin: isAdminEmail(session.email),
+  });
+  pushState(session);
+}
+
+async function handleMessage(session: Session, msg: ClientMsg) {
+  if (msg.type === 'auth') return handleAuth(session, msg);
+  if (!session.playerId) throw new Error('Sign in first.');
+
+  if (msg.type === 'view') {
+    session.view = parseViewport(msg);
+    session.cache = null; // view changed → next push is a full snapshot
+    pushState(session);
+    return;
+  }
+  if (msg.type === 'adminStats') {
+    if (!isAdminEmail(session.email)) throw new Error('Not authorized.');
+    const res = await ask<Extract<SimToGw, { t: 'adminStatsRes' }>>({
+      t: 'adminStats',
+      reqId: ++reqSeq,
+      email: session.email,
+    });
+    if (!res.ok || !res.data) throw new Error(res.error ?? 'Stats unavailable.');
+    send(session.ws, res.data);
+    return;
+  }
+
+  const res = await ask<Extract<SimToGw, { t: 'actRes' }>>({
+    t: 'act',
+    reqId: ++reqSeq,
+    sid: session.sid,
+    playerId: session.playerId,
+    msg,
+  });
+  if (!res.ok) throw new Error(res.error ?? 'Something went wrong.');
+  // Fold the actor's fresh entities into the mirror and push immediately —
+  // everyone else picks the change up on the next publication.
+  if (res.own) {
+    for (const a of res.own.armies) mirror.armies.set(a.id, a);
+    for (const v of res.own.caravans) mirror.caravans.set(v.id, v);
+  }
+  if (res.roads) mirror.roads = res.roads;
+  if (res.me) session.me = res.me;
+  pushState(session, res.now);
+}
+
+// ---- WebSocket plumbing ----
+
+const httpServer = http.createServer();
+const wss = new WebSocketServer({ server: httpServer });
+
+wss.on('connection', (ws) => {
+  const session: Session = {
+    ws,
+    sid: `${GW_ID}:${++sidSeq}`,
+    uid: null,
+    playerId: null,
+    email: null,
+    playerName: '???',
+    view: null,
+    cache: null,
+    me: null,
+  };
+  sessions.add(session);
+
+  ws.on('message', (raw) => {
+    let msg: ClientMsg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return send(ws, { type: 'error', message: 'Bad message.' });
+    }
+    handleMessage(session, msg).catch((err) => {
+      send(ws, { type: 'error', message: err instanceof Error ? err.message : 'Something went wrong.' });
+    });
+  });
+
+  const bye = () => {
+    if (sessions.delete(session) && session.playerId) tell({ t: 'sessionEnd', sid: session.sid });
+  };
+  ws.on('close', bye);
+  ws.on('error', bye);
+});
+
+process.on('message', (m: SimToGw | { t: 'conn' }, handle) => {
+  if (m.t === 'conn') {
+    const socket = handle as Socket;
+    httpServer.emit('connection', socket);
+    socket.resume();
+    return;
+  }
+  if (m.t === 'pub') return applyPub(m);
+  const waiter = pending.get((m as { reqId: number }).reqId);
+  if (waiter) {
+    pending.delete((m as { reqId: number }).reqId);
+    waiter(m);
+  }
+});
+
+// Orphaned by the primary (crash or dev-mode restart) → exit with it.
+process.on('disconnect', () => process.exit(0));
+
+process.send!({ t: 'gwReady' });

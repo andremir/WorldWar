@@ -186,6 +186,9 @@ export function findPath(
   toLat: number,
   toLng: number,
   mode: 'land' | 'any',
+  /** Optional A* expansion budget: exceeded = treated as unreachable. Used by
+   * cheap reachability checks so "no route exists" can't sweep a continent. */
+  maxIterations = 2_000_000,
 ): PathResult | null {
   const allow = (idx: number) => (mode === 'any' ? true : grid[idx] === 1);
   const from = cellOf(fromLat, fromLng);
@@ -246,7 +249,7 @@ export function findPath(
   let found = false;
   let iterations = 0;
   while (heap.length) {
-    if (++iterations > 2_000_000) break; // safety valve
+    if (++iterations > maxIterations) break; // budget/safety valve
     const [, current] = pop()!;
     if (current === goal) {
       found = true;

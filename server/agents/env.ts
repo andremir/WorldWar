@@ -1,0 +1,180 @@
+/**
+ * WorldWarEnv — a Gym-style research environment (Tier 4).
+ *
+ * Each env owns a DEDICATED throwaway server process (fresh world, own WAL,
+ * high game speed), so episodes are isolated and reproducible; the WAL of an
+ * episode IS its action dataset (see export-episode.mjs).
+ *
+ *   const env = new WorldWarEnv({ players: 4 });
+ *   let obs = await env.reset();
+ *   ({ obs, rewards, done } = await env.step(actions));  // actions: (ClientMsg|null)[]
+ *   await env.close();
+ *
+ * step() applies one action per player, lets the world run for epochMs of
+ * real time (game time = epochMs × gameSpeed), then returns fresh
+ * observations and DELTA rewards (change in score since the last step).
+ */
+import { type ChildProcess, fork } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { ClientMsg } from '../../shared/types.ts';
+import { AgentClient, type Observation } from './client.ts';
+
+const SERVER_ENTRY = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'index.ts');
+
+export interface RewardWeights {
+  /** Per unit of stockpiled resources (all four kinds). */
+  resources: number;
+  cities: number;
+  outposts: number;
+  /** Per unit of army headcount (garrisons). */
+  units: number;
+  /** Flat bonus per step for still having at least one city. */
+  survival: number;
+}
+
+const DEFAULT_WEIGHTS: RewardWeights = { resources: 0.001, cities: 25, outposts: 5, units: 0.5, survival: 1 };
+
+export interface EnvOptions {
+  players?: number;
+  gameSpeed?: number;
+  epochMs?: number;
+  maxSteps?: number;
+  port?: number;
+  rewardWeights?: Partial<RewardWeights>;
+  /** Auto-found spread-out capitals on reset so episodes start comparable. */
+  autoFound?: boolean;
+}
+
+/** Deterministic, far-apart capital sites (all land). */
+const SPAWNS: [number, number][] = [
+  [40.4, -3.7], // Madrid
+  [48.8, 2.3], // Paris
+  [52.4, 16.9], // Poznań
+  [39.9, 32.8], // Ankara
+  [45.4, 10.9], // Verona
+  [50.4, 30.5], // Kyiv
+  [36.7, 3.0], // Algiers
+  [30.0, 31.2], // Cairo
+];
+
+export class WorldWarEnv {
+  readonly n: number;
+  readonly gameSpeed: number;
+  readonly epochMs: number;
+  readonly maxSteps: number;
+  readonly weights: RewardWeights;
+  readonly port: number;
+  readonly autoFound: boolean;
+  /** Paths of the current episode's artifacts (world snapshot + WAL). */
+  worldFile = '';
+  walFile = '';
+
+  private server: ChildProcess | null = null;
+  private clients: AgentClient[] = [];
+  private lastScores: number[] = [];
+  private steps = 0;
+
+  constructor(opts: EnvOptions = {}) {
+    this.n = opts.players ?? 4;
+    this.gameSpeed = opts.gameSpeed ?? 5000;
+    this.epochMs = opts.epochMs ?? 1500;
+    this.maxSteps = opts.maxSteps ?? 100;
+    this.weights = { ...DEFAULT_WEIGHTS, ...opts.rewardWeights };
+    this.port = opts.port ?? 4100 + Math.floor(Math.random() * 800);
+    this.autoFound = opts.autoFound ?? true;
+  }
+
+  score(obs: Observation): number {
+    const w = this.weights;
+    let s = 0;
+    for (const c of obs.me.cities) {
+      s += w.cities;
+      s += (c.resources.food + c.resources.wood + c.resources.stone + c.resources.gold) * w.resources;
+      s += (c.units.militia + c.units.knight + c.units.catapult + c.units.galley) * w.units;
+    }
+    s += obs.world.nodes.filter((n) => n.outpost?.ownerId === obs.playerId).length * w.outposts;
+    if (obs.me.cities.length > 0) s += w.survival;
+    return s;
+  }
+
+  async reset(): Promise<Observation[]> {
+    await this.close();
+    const dir = mkdtempSync(join(tmpdir(), 'worldwar-env-'));
+    this.worldFile = join(dir, 'world.json');
+    this.walFile = join(dir, 'wal.log');
+    this.server = fork(SERVER_ENTRY, {
+      env: {
+        ...process.env,
+        PORT: String(this.port),
+        GAME_SPEED: String(this.gameSpeed),
+        ALLOW_TEST_AUTH: '1',
+        WORLD_FILE: this.worldFile,
+        WAL_FILE: this.walFile,
+        GATEWAYS: '1',
+        PATH_WORKERS: '0',
+        METRICS: '',
+      },
+      stdio: 'ignore',
+    });
+
+    // Wait for the server to accept connections.
+    const url = `ws://localhost:${this.port}`;
+    const deadline = Date.now() + 30_000;
+    for (let i = 0; i < this.n; i++) {
+      for (;;) {
+        try {
+          this.clients[i] = await AgentClient.connect(url, `env${i}`, `Env${i}`, 4000);
+          break;
+        } catch (err) {
+          if (Date.now() > deadline) throw new Error(`env server did not come up: ${err}`);
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+    }
+
+    if (this.autoFound) {
+      await Promise.all(
+        this.clients.map((c, i) =>
+          c.act({ type: 'found', lat: SPAWNS[i % SPAWNS.length][0], lng: SPAWNS[i % SPAWNS.length][1], cityName: `Env${i} City` }),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 500));
+    }
+
+    this.steps = 0;
+    const obs = this.clients.map((c) => c.observe());
+    this.lastScores = obs.map((o) => this.score(o));
+    return obs;
+  }
+
+  async step(actions: (ClientMsg | null)[]): Promise<{ obs: Observation[]; rewards: number[]; done: boolean }> {
+    await Promise.all(actions.map((a, i) => (a ? this.clients[i].act(a) : Promise.resolve(null))));
+    await new Promise((r) => setTimeout(r, this.epochMs));
+    this.steps++;
+    const obs = this.clients.map((c) => c.observe());
+    const scores = obs.map((o) => this.score(o));
+    const rewards = scores.map((s, i) => s - (this.lastScores[i] ?? 0));
+    this.lastScores = scores;
+    return { obs, rewards, done: this.steps >= this.maxSteps };
+  }
+
+  /** Final absolute scores (not deltas) — for leaderboards. */
+  finalScores(): number[] {
+    return this.clients.map((c) => this.score(c.observe()));
+  }
+
+  async close() {
+    for (const c of this.clients) c.close();
+    this.clients = [];
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      srv.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 300));
+      if (!srv.killed) srv.kill('SIGKILL');
+    }
+  }
+}

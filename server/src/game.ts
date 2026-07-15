@@ -4,12 +4,14 @@ import type {
   CaravanView,
   CityRoadView,
   CityView,
+  DiploView,
   LatLng,
   MyCityView,
   NewCityInfo,
   NodeType,
   NodeView,
   PathPoint,
+  ProposalView,
   Report,
   Resources,
   RoadView,
@@ -25,6 +27,8 @@ import {
   CARAVAN_WATER_KMH,
   GALLEY_CAPACITY,
   GAME_SPEED,
+  GOLD_PER_CITY,
+  citiesAllowed,
   MAX_CITIES,
   MAX_OUTPOST_RANGE_KM,
   MAX_SUPPLY_ROUTES,
@@ -55,7 +59,7 @@ import {
   timePath,
   trainTimeMs,
 } from './defs.ts';
-import { findPath, isLand, isWater, nearWater, segmentCrossesWater } from './landgrid.ts';
+import { findPath, isLand, isWater, nearWater, segmentCrossesWater, type PathResult } from './landgrid.ts';
 
 /** Per-segment water flags (length path.length-1): does each leg cross the sea? */
 function segmentWaterFlags(path: LatLng[]): boolean[] {
@@ -86,6 +90,8 @@ export interface Player {
   cityIds: string[];
   reports: Report[];
   createdAt: number;
+  /** Publicly marked a truce-breaker until this time (0 = clean record). */
+  oathbreakerUntil: number;
   /** Usage stats for the admin panel (best-effort: not WAL-journaled). */
   stats: PlayerStats;
 }
@@ -104,6 +110,44 @@ export interface PlayerStats {
 
 export function emptyStats(): PlayerStats {
   return { logins: 0, lastLoginAt: null, lastSeenAt: null, totalOnlineMs: 0, sessions: [] };
+}
+
+/**
+ * A route precomputed off-thread (2d). march() only trusts it when the
+ * from/to/mode match its own question exactly; `route: null` means the worker
+ * found no path (same meaning as findPath returning null).
+ */
+export interface RouteHint {
+  fromLat: number;
+  fromLng: number;
+  toLat: number;
+  toLng: number;
+  mode: 'land' | 'any';
+  route: PathResult | null;
+}
+
+/** The attack-march endpoints for `msg`, if they can be known before applying. */
+export function attackRouteQuery(
+  world: World,
+  msg: { cityId?: unknown; targetType?: string; targetId?: unknown; units?: Partial<Record<UnitId, number>> },
+): Omit<RouteHint, 'route'> | null {
+  const city = world.cities[String(msg.cityId)];
+  if (!city) return null;
+  let to: LatLng | null = null;
+  if (msg.targetType === 'city') {
+    const t = world.cities[String(msg.targetId)];
+    if (t) to = { lat: t.lat, lng: t.lng };
+  } else if (msg.targetType === 'outpost') {
+    const n = world.nodes[String(msg.targetId)];
+    if (n) to = { lat: n.lat, lng: n.lng };
+  } else if (msg.targetType === 'road') {
+    const r = world.cityRoads[String(msg.targetId)];
+    if (r && r.path.length) to = pathMidpoint(r.path);
+  }
+  // Caravan targets move — interception is computed at apply time only.
+  if (!to) return null;
+  const mode: 'land' | 'any' = (msg.units?.galley ?? 0) > 0 ? 'any' : 'land';
+  return { fromLat: city.lat, fromLng: city.lng, toLat: to.lat, toLng: to.lng, mode };
 }
 
 export interface City {
@@ -193,6 +237,44 @@ export interface SupplyRoute {
   cargo: Resources;
   /** Id of the caravan currently in flight for this route, or null. */
   inFlight: string | null;
+  /** 'tribute' = pays another empire (created by an accepted demand). */
+  kind: 'transfer' | 'tribute';
+  /** Obligation end time (0 = open-ended). Tribute routes expire here. */
+  until: number;
+}
+
+// ---- diplomacy ----
+
+/** Effectively "forever" for truce timestamps (permanent peace). */
+export const PEACE_FOREVER = 4e15;
+/** How long a truce-breaker wears the public mark (game-hours). */
+export const OATHBREAKER_HRS = 168;
+const PROPOSAL_TTL_HRS = 24;
+const MAX_OPEN_PROPOSALS = 8;
+
+/** Game-hours → real ms at the current game speed. */
+const hrs = (h: number) => (h * 3_600_000) / GAME_SPEED;
+
+/** Standing relation between two players (key = sorted "a|b"). */
+export interface PairRelation {
+  key: string;
+  /** Truce active until this time (PEACE_FOREVER = permanent peace); 0 = none. */
+  truceUntil: number;
+  /** Standing tribute obligation between the pair, or null. */
+  tribute: { payerId: string; cargo: Resources; until: number; routeId: string | null } | null;
+}
+
+export interface DiploProposal {
+  id: string;
+  fromId: string;
+  toId: string;
+  kind: 'truce' | 'peace' | 'tribute';
+  /** Tribute demand: goods per shipment. */
+  cargo: Resources | null;
+  /** Truce/tribute length in game-hours (ignored for peace). */
+  durationHrs: number;
+  expiresAt: number;
+  createdAt: number;
 }
 
 /** A player-built road between two of their own cities; speeds shipments along that pair. */
@@ -216,6 +298,10 @@ export interface World {
   caravans: Record<string, Caravan>;
   cityRoads: Record<string, CityRoad>;
   supplyRoutes: Record<string, SupplyRoute>;
+  /** Pair relations (truces, tribute obligations), keyed by sorted "a|b". */
+  diplo: Record<string, PairRelation>;
+  /** Open diplomatic proposals awaiting a response. */
+  proposals: Record<string, DiploProposal>;
   nextId: number;
   /** Seeded PRNG state — all game randomness flows through Game.rand() so that
    * WAL action replay after a crash is deterministic. */
@@ -233,6 +319,8 @@ export function emptyWorld(): World {
     caravans: {},
     cityRoads: {},
     supplyRoutes: {},
+    diplo: {},
+    proposals: {},
     nextId: 1,
     rngState: 0x9e3779b9,
     walSeq: 0,
@@ -388,6 +476,7 @@ export class Game {
       cityIds: [],
       reports: [],
       createdAt: Date.now(),
+      oathbreakerUntil: 0,
       stats: emptyStats(),
     };
     this.world.players[id] = player;
@@ -513,6 +602,7 @@ export class Game {
 
     let capital: City | undefined;
     let cost = zeroRes();
+    let settlerPort: City | undefined;
     if (!isFirst) {
       if (player.cityIds.length >= MAX_CITIES) {
         throw new Error(`City limit reached (max ${MAX_CITIES}).`);
@@ -526,10 +616,33 @@ export class Game {
           `Not enough in your capital to settle here — needs ${cost.food}🌾 ${cost.wood}🪵 ${cost.stone}🪨 ${cost.gold}🪙.`,
         );
       }
+      // Wealth gates expansion: every GOLD_PER_CITY held unlocks a city slot.
+      const goldHeld = this.empireGold(player, now);
+      const allowed = citiesAllowed(goldHeld);
+      if (player.cityIds.length >= allowed) {
+        const need = player.cityIds.length * GOLD_PER_CITY;
+        throw new Error(
+          `Your treasury can't support another city — hold ${need}🪙 across your empire to unlock the next one (have ${Math.floor(goldHeld)}🪙).`,
+        );
+      }
+      // No empire presence across water without a port: settling somewhere
+      // your capital can't reach by land takes a SETTLER FLEET — a Harbor
+      // plus one Merchant Ship (consumed) in any of your cities.
+      if (!this.reachableByLand(capital.lat, capital.lng, lat, lng)) {
+        settlerPort = player.cityIds
+          .map((id) => this.world.cities[id])
+          .find((c) => c && c.buildings.harbor >= 1 && c.merchantShips >= 1);
+        if (!settlerPort) {
+          throw new Error(
+            'No land route there — settling overseas needs a settler fleet: a Harbor and 1 Merchant Ship in one of your cities.',
+          );
+        }
+      }
     }
 
     // --- all checks passed: charge and build ---
     if (capital) this.pay(capital, cost);
+    if (settlerPort) settlerPort.merchantShips -= 1; // the settler fleet sails one way
     const fallbackName = isFirst ? `${player.name}'s Capital` : `${player.name}'s Colony`;
     const name = cityName.trim().slice(0, 24) || fallbackName;
     const city: City = {
@@ -647,6 +760,10 @@ export class Game {
     const dist = haversineKm(city.lat, city.lng, node.lat, node.lng);
     if (dist > MAX_OUTPOST_RANGE_KM) {
       throw new Error(`Too far: ${Math.round(dist)} km (max ${MAX_OUTPOST_RANGE_KM} km from your city).`);
+    }
+    // Claims across the water need a port to service the outpost.
+    if (!this.reachableByLand(city.lat, city.lng, node.lat, node.lng) && city.buildings.harbor < 1) {
+      throw new Error(`That node is across the water — ${city.name} needs a Harbor to supply an overseas outpost.`);
     }
     this.applyProduction(city, now);
     if (!this.canAfford(city, OUTPOST_COST)) throw new Error('Not enough resources.');
@@ -909,7 +1026,16 @@ export class Game {
       throw new Error('You already have a route between those cities.');
     }
     const id = this.newId('sr');
-    this.world.supplyRoutes[id] = { id, ownerId: player.id, fromCityId: from.id, toCityId: to.id, cargo, inFlight: null };
+    this.world.supplyRoutes[id] = {
+      id,
+      ownerId: player.id,
+      fromCityId: from.id,
+      toCityId: to.id,
+      cargo,
+      inFlight: null,
+      kind: 'transfer',
+      until: 0,
+    };
     this.report(player.id, `🔁 Supply route opened: ${from.name} → ${to.name} (${total} per trip).`, Date.now());
   }
 
@@ -917,7 +1043,183 @@ export class Game {
     const route = this.world.supplyRoutes[routeId];
     if (!route || route.ownerId !== player.id) throw new Error('Not your route.');
     delete this.world.supplyRoutes[routeId];
+    if (route.kind === 'tribute') {
+      // Stopping payments is allowed — but the other side hears about it.
+      const to = this.world.cities[route.toCityId];
+      const rel = to ? this.relation(player.id, to.ownerId) : null;
+      if (rel?.tribute?.routeId === route.id) rel.tribute = null;
+      if (to) {
+        this.report(to.ownerId, `💸 ${player.name} has stopped paying tribute!`, Date.now());
+        this.report(player.id, `💸 You stopped paying tribute to ${this.world.players[to.ownerId]?.name ?? '???'}.`, Date.now());
+      }
+      return;
+    }
     this.report(player.id, '🔁 Supply route closed.', Date.now());
+  }
+
+  // ---- diplomacy ----
+
+  private pairKey(a: string, b: string): string {
+    return a < b ? `${a}|${b}` : `${b}|${a}`;
+  }
+
+  /** Get (or create) the standing relation between two players. */
+  relation(a: string, b: string): PairRelation {
+    const key = this.pairKey(a, b);
+    let rel = this.world.diplo[key];
+    if (!rel) {
+      rel = { key, truceUntil: 0, tribute: null };
+      this.world.diplo[key] = rel;
+    }
+    return rel;
+  }
+
+  truceActive(a: string, b: string, now: number): boolean {
+    return this.relation(a, b).truceUntil > now;
+  }
+
+  /** Send a diplomatic proposal: demand tribute, offer a truce, or offer peace. */
+  diploPropose(
+    player: Player,
+    toPlayerId: string,
+    kind: 'truce' | 'peace' | 'tribute',
+    cargoIn: Partial<Resources> | undefined,
+    durationHrsIn: number | undefined,
+    now: number,
+  ) {
+    const target = this.world.players[toPlayerId];
+    if (!target) throw new Error('That empire no longer exists.');
+    if (target.id === player.id) throw new Error('You cannot negotiate with yourself.');
+    if (kind !== 'truce' && kind !== 'peace' && kind !== 'tribute') throw new Error('Unknown proposal.');
+
+    const open = Object.values(this.world.proposals).filter((p) => p.fromId === player.id);
+    if (open.length >= MAX_OPEN_PROPOSALS) throw new Error('Too many open proposals — wait for answers.');
+    if (open.some((p) => p.toId === target.id && p.kind === kind)) {
+      throw new Error('You already have that proposal pending with them.');
+    }
+
+    let cargo: Resources | null = null;
+    let durationHrs = Math.max(1, Math.floor(durationHrsIn ?? 24));
+    if (kind === 'tribute') {
+      cargo = zeroRes();
+      let total = 0;
+      for (const r of RES_IDS) {
+        const n = Math.floor(cargoIn?.[r] ?? 0);
+        if (n < 0) throw new Error('Invalid amount.');
+        cargo[r] = n;
+        total += n;
+      }
+      if (total === 0) throw new Error('Demand at least some goods.');
+    } else if (kind === 'peace') {
+      durationHrs = 0;
+    }
+
+    const id = this.newId('dp');
+    this.world.proposals[id] = {
+      id,
+      fromId: player.id,
+      toId: target.id,
+      kind,
+      cargo,
+      durationHrs,
+      // Answering takes human time regardless of game speed — never let a
+      // proposal lapse in under 5 real minutes.
+      expiresAt: now + Math.max(hrs(PROPOSAL_TTL_HRS), 300_000),
+      createdAt: now,
+    };
+    const what =
+      kind === 'tribute'
+        ? `demands tribute (${cargo ? RES_IDS.filter((r) => cargo![r] > 0).map((r) => `${cargo![r]} ${r}`).join(', ') : ''} per shipment, ${durationHrs}h)`
+        : kind === 'peace'
+          ? 'offers permanent peace'
+          : `offers a ${durationHrs}h truce`;
+    this.report(target.id, `🕊 ${player.name} ${what}. Respond in Diplomacy.`, now);
+    this.report(player.id, `🕊 Proposal sent to ${target.name}.`, now);
+  }
+
+  /** Accept or reject a proposal addressed to you. */
+  diploRespond(player: Player, proposalId: string, accept: boolean, now: number) {
+    const prop = this.world.proposals[proposalId];
+    if (!prop || prop.toId !== player.id) throw new Error('That proposal is not on your table.');
+    delete this.world.proposals[proposalId];
+    const from = this.world.players[prop.fromId];
+    if (!from) return;
+
+    if (!accept) {
+      this.report(from.id, `🕊 ${player.name} rejected your ${prop.kind} proposal.`, now);
+      this.report(player.id, `🕊 You rejected ${from.name}'s ${prop.kind} proposal.`, now);
+      return;
+    }
+
+    const rel = this.relation(from.id, player.id);
+    if (prop.kind === 'truce' || prop.kind === 'peace') {
+      rel.truceUntil = prop.kind === 'peace' ? PEACE_FOREVER : now + hrs(prop.durationHrs);
+      const label = prop.kind === 'peace' ? 'Permanent peace' : `A ${prop.durationHrs}h truce`;
+      this.report(from.id, `🕊 ${label} with ${player.name} is now in force.`, now);
+      this.report(player.id, `🕊 ${label} with ${from.name} is now in force.`, now);
+      return;
+    }
+
+    // Tribute accepted: the responder pays the demander via an auto supply route.
+    const payerCapital = this.world.cities[player.cityIds[0] ?? ''];
+    const demanderCapital = this.world.cities[from.cityIds[0] ?? ''];
+    if (!payerCapital || !demanderCapital) throw new Error('Both sides need a capital for tribute.');
+    const until = now + hrs(prop.durationHrs);
+    const routeId = this.newId('sr');
+    this.world.supplyRoutes[routeId] = {
+      id: routeId,
+      ownerId: player.id,
+      fromCityId: payerCapital.id,
+      toCityId: demanderCapital.id,
+      cargo: { ...(prop.cargo ?? zeroRes()) },
+      inFlight: null,
+      kind: 'tribute',
+      until,
+    };
+    rel.tribute = { payerId: player.id, cargo: { ...(prop.cargo ?? zeroRes()) }, until, routeId };
+    this.report(from.id, `💰 ${player.name} accepted your tribute demand — shipments begin.`, now);
+    this.report(player.id, `💰 You now pay tribute to ${from.name} (${prop.durationHrs}h).`, now);
+  }
+
+  /** Truce/tribute status + open proposals, for the owner's sidebar. */
+  diploViews(player: Player, now: number): DiploView {
+    const relations: DiploView['relations'] = [];
+    for (const rel of Object.values(this.world.diplo)) {
+      const [a, b] = rel.key.split('|');
+      if (a !== player.id && b !== player.id) continue;
+      const otherId = a === player.id ? b : a;
+      const other = this.world.players[otherId];
+      if (!other) continue;
+      const truce = rel.truceUntil > now ? rel.truceUntil : 0;
+      const tribute =
+        rel.tribute && rel.tribute.until > now
+          ? {
+              payerId: rel.tribute.payerId,
+              cargoTotal: RES_IDS.reduce((s, r) => s + rel.tribute!.cargo[r], 0),
+              until: rel.tribute.until,
+            }
+          : null;
+      if (!truce && !tribute) continue;
+      relations.push({ playerId: otherId, playerName: other.name, truceUntil: truce, tribute });
+    }
+    const toView = (p: DiploProposal): ProposalView => ({
+      id: p.id,
+      fromId: p.fromId,
+      fromName: this.world.players[p.fromId]?.name ?? '???',
+      toId: p.toId,
+      toName: this.world.players[p.toId]?.name ?? '???',
+      kind: p.kind,
+      cargo: p.cargo ? { ...p.cargo } : null,
+      durationHrs: p.durationHrs,
+      expiresAt: p.expiresAt,
+    });
+    const props = Object.values(this.world.proposals);
+    return {
+      relations,
+      incoming: props.filter((p) => p.toId === player.id).map(toView),
+      outgoing: props.filter((p) => p.fromId === player.id).map(toView),
+      oathbreakerUntil: player.oathbreakerUntil > now ? player.oathbreakerUntil : 0,
+    };
   }
 
   /** Build or upgrade a road between two of your own cities to speed shipments. */
@@ -1044,11 +1346,23 @@ export class Game {
     toLat: number,
     toLng: number,
     units: Record<UnitId, number>,
+    hint?: RouteHint,
   ): { path: PathPoint[]; totalMs: number } {
     const hasShips = units.galley > 0;
     const landUnits = units.militia + units.knight + units.catapult;
     const mode = hasShips ? 'any' : 'land';
-    const route = findPath(fromLat, fromLng, toLat, toLng, mode);
+    // A precomputed route (from the path worker pool) is only trusted when it
+    // answers exactly this question; anything else falls back to inline A*.
+    // findPath is deterministic, so both give byte-identical results.
+    const route =
+      hint &&
+      hint.fromLat === fromLat &&
+      hint.fromLng === fromLng &&
+      hint.toLat === toLat &&
+      hint.toLng === toLng &&
+      hint.mode === mode
+        ? hint.route
+        : findPath(fromLat, fromLng, toLat, toLng, mode);
     if (!route) {
       throw new Error(
         hasShips
@@ -1080,6 +1394,7 @@ export class Game {
     unitCounts: Partial<Record<UnitId, number>>,
     now: number,
     intent: 'raid' | 'sack' | 'conquer' = 'raid',
+    routeHint?: RouteHint,
   ) {
     const city = this.ownedCity(player, cityId);
 
@@ -1152,7 +1467,27 @@ export class Game {
       targetDesc = b ? `the road between ${a.name} and ${b.name}` : `${a.name}'s connector road`;
     }
 
-    const { path, totalMs } = this.march(city.lat, city.lng, toLat, toLng, units);
+    const { path, totalMs } = this.march(city.lat, city.lng, toLat, toLng, units, routeHint);
+
+    // Soft diplomacy enforcement — only once the attack is actually happening:
+    // attacking under a truce is ALLOWED, but it shatters the truce, cancels
+    // any tribute deal, and publicly marks the attacker an oathbreaker.
+    // Betrayal is a choice, not an error.
+    if (targetOwnerId && targetOwnerId !== player.id) {
+      const rel = this.relation(player.id, targetOwnerId);
+      if (rel.truceUntil > now) {
+        rel.truceUntil = 0;
+        player.oathbreakerUntil = now + hrs(OATHBREAKER_HRS);
+        const victim = this.world.players[targetOwnerId];
+        this.report(player.id, `🚩 You broke your truce with ${victim?.name ?? '???'} — you are marked an oathbreaker.`, now);
+        if (victim) this.report(victim.id, `🚩 ${player.name} BROKE THE TRUCE! They are marked an oathbreaker.`, now);
+      }
+      if (rel.tribute) {
+        if (rel.tribute.routeId) delete this.world.supplyRoutes[rel.tribute.routeId];
+        rel.tribute = null;
+      }
+    }
+
     for (const u of UNIT_IDS) city.units[u] -= units[u];
 
     const army: Army = {
@@ -1181,6 +1516,17 @@ export class Game {
     if (targetOwnerId && targetType !== 'caravan') {
       this.report(targetOwnerId, `⚠️ ${player.name} is marching on ${targetDesc}!`, now);
     }
+  }
+
+  /**
+   * Can you walk from A to B? Fast pass: a dry straight line proves yes.
+   * Otherwise a BUDGETED land A* — if no route is found within the budget,
+   * we call it overseas (a bounded false-negative beats a continent sweep
+   * on the sim thread; a genuine detour that long is a sea trip anyway).
+   */
+  private reachableByLand(aLat: number, aLng: number, bLat: number, bLng: number): boolean {
+    if (!segmentCrossesWater(aLat, aLng, bLat, bLng)) return true;
+    return findPath(aLat, aLng, bLat, bLng, 'land', 60_000) !== null;
   }
 
   /** Resolve a specific city the player owns. */
@@ -1249,6 +1595,23 @@ export class Game {
       }
     }
 
+    // Diplomacy expiries: stale proposals lapse; finished tribute deals close.
+    for (const prop of Object.values(this.world.proposals)) {
+      if (prop.expiresAt <= now) {
+        delete this.world.proposals[prop.id];
+        this.report(prop.fromId, `🕊 Your ${prop.kind} proposal expired unanswered.`, now);
+      }
+    }
+    for (const rel of Object.values(this.world.diplo)) {
+      if (rel.tribute && rel.tribute.until <= now) {
+        if (rel.tribute.routeId) delete this.world.supplyRoutes[rel.tribute.routeId];
+        const [a, b] = rel.key.split('|');
+        this.report(a, '💰 A tribute arrangement has run its course.', now);
+        this.report(b, '💰 A tribute arrangement has run its course.', now);
+        rel.tribute = null;
+      }
+    }
+
     // Standing supply routes: dispatch when idle and the source has the goods.
     for (const route of Object.values(this.world.supplyRoutes)) {
       if (route.inFlight && !this.world.caravans[route.inFlight]) route.inFlight = null;
@@ -1256,7 +1619,15 @@ export class Game {
       const from = this.world.cities[route.fromCityId];
       const to = this.world.cities[route.toCityId];
       const player = this.world.players[route.ownerId];
-      if (!from || !to || !player || from.ownerId !== route.ownerId || to.ownerId !== route.ownerId) {
+      // Tribute routes end elsewhere: destination just has to exist (it's the
+      // demander's city); transfers require both cities still owned.
+      const valid =
+        from &&
+        to &&
+        player &&
+        from.ownerId === route.ownerId &&
+        (route.kind === 'tribute' ? to.ownerId !== route.ownerId : to.ownerId === route.ownerId);
+      if (!valid || (route.until > 0 && route.until <= now)) {
         delete this.world.supplyRoutes[route.id];
         continue;
       }
@@ -1673,14 +2044,16 @@ export class Game {
   // ---- views ----
 
   cityView(city: City): CityView {
+    const owner = this.world.players[city.ownerId];
     return {
       id: city.id,
       name: city.name,
       ownerId: city.ownerId,
-      ownerName: this.world.players[city.ownerId]?.name ?? '???',
+      ownerName: owner?.name ?? '???',
       lat: city.lat,
       lng: city.lng,
       size: city.buildings.townhall,
+      ...((owner?.oathbreakerUntil ?? 0) > Date.now() ? { oathbreaker: true } : {}),
     };
   }
 
@@ -1720,17 +2093,40 @@ export class Game {
     return out;
   }
 
+  /** Gold currently held across all of a player's cities. */
+  private empireGold(player: Player, now: number): number {
+    let gold = 0;
+    for (const id of player.cityIds) {
+      const c = this.world.cities[id];
+      if (!c) continue;
+      this.applyProduction(c, now);
+      gold += c.resources.gold;
+    }
+    return gold;
+  }
+
   /** Cost/eligibility to settle another city (null before the capital exists). */
   newCityInfo(player: Player, now: number): NewCityInfo | null {
     if (player.cityIds.length === 0) return null;
     const cost = newCityCost(player.cityIds.length);
     const capital = this.world.cities[player.cityIds[0]];
-    let affordable = false;
+    const goldHeld = Math.floor(this.empireGold(player, now));
+    const allowed = citiesAllowed(goldHeld);
+    const wealthOk = player.cityIds.length < allowed;
+    let costOk = false;
     if (capital) {
       this.applyProduction(capital, now);
-      affordable = RES_IDS.every((r) => capital.resources[r] >= cost[r]);
+      costOk = RES_IDS.every((r) => capital.resources[r] >= cost[r]);
     }
-    return { cost, affordable, atCap: player.cityIds.length >= MAX_CITIES, maxCities: MAX_CITIES };
+    return {
+      cost,
+      affordable: costOk && wealthOk,
+      atCap: player.cityIds.length >= MAX_CITIES,
+      maxCities: MAX_CITIES,
+      allowed,
+      goldHeld,
+      goldNeeded: wealthOk ? 0 : player.cityIds.length * GOLD_PER_CITY,
+    };
   }
 
   myCityView(city: City, now: number): MyCityView {
@@ -1840,6 +2236,8 @@ export class Game {
         toName: b.name,
         cargo: { ...r.cargo },
         inFlight: !!r.inFlight,
+        kind: r.kind,
+        until: r.until,
       });
     }
     return out;

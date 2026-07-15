@@ -64,6 +64,8 @@ export interface CityView {
   lng: number;
   /** Town hall level, shown as city size. */
   size: number;
+  /** Owner recently broke a truce — publicly visible mark. */
+  oathbreaker?: boolean;
 }
 
 export interface UpgradeInfo {
@@ -170,6 +172,44 @@ export interface SupplyRouteView {
   cargo: Resources;
   /** True while a shipment from this route is currently in transit. */
   inFlight: boolean;
+  /** 'tribute' when this route pays another empire (from an accepted demand). */
+  kind: 'transfer' | 'tribute';
+  /** When a tribute obligation ends (0 = open-ended). */
+  until: number;
+}
+
+// ---- diplomacy ----
+
+export type DiploKind = 'truce' | 'peace' | 'tribute';
+
+export interface ProposalView {
+  id: string;
+  fromId: string;
+  fromName: string;
+  toId: string;
+  toName: string;
+  kind: DiploKind;
+  /** Tribute demand: goods per shipment. */
+  cargo: Resources | null;
+  /** Truce/tribute length in game-hours (peace is permanent). */
+  durationHrs: number;
+  expiresAt: number;
+}
+
+export interface RelationView {
+  playerId: string;
+  playerName: string;
+  /** Truce active until this server time (a very large value = permanent peace). */
+  truceUntil: number;
+  tribute: { payerId: string; cargoTotal: number; until: number } | null;
+}
+
+export interface DiploView {
+  relations: RelationView[];
+  incoming: ProposalView[];
+  outgoing: ProposalView[];
+  /** Set while YOU are publicly marked an oathbreaker. */
+  oathbreakerUntil: number;
 }
 
 export interface LatLng {
@@ -215,11 +255,17 @@ export interface Report {
 
 export interface NewCityInfo {
   cost: Resources;
-  /** True if your capital currently holds the cost. */
+  /** True when the capital holds the cost AND wealth allows another city. */
   affordable: boolean;
-  /** True once you've hit the city limit. */
+  /** True once you've hit the hard city limit. */
   atCap: boolean;
   maxCities: number;
+  /** Cities your current treasury supports (min 1, capped at maxCities). */
+  allowed: number;
+  /** Gold currently held across the whole empire. */
+  goldHeld: number;
+  /** Gold the empire must hold to unlock the NEXT city slot (0 = unlocked). */
+  goldNeeded: number;
 }
 
 export interface StateMsg {
@@ -237,6 +283,8 @@ export interface StateMsg {
     cityRoads: CityRoadView[];
     /** Standing supply routes that auto-ship between your cities. */
     supplyRoutes: SupplyRouteView[];
+    /** Truces, tribute obligations, and pending proposals. */
+    diplo: DiploView;
     reports: Report[];
   };
   world: {
@@ -357,6 +405,10 @@ export type ClientMsg =
   // Standing supply route: auto-ships `cargo` between your cities whenever the source has it.
   | { type: 'routeCreate'; fromCityId: string; toCityId: string; cargo: Partial<Resources> }
   | { type: 'routeCancel'; routeId: string }
+  // Diplomacy: demand tribute (cargo per shipment, for durationHrs), offer a
+  // truce (durationHrs), or offer permanent peace. The target gets a proposal.
+  | { type: 'diplo'; toPlayerId: string; kind: DiploKind; cargo?: Partial<Resources>; durationHrs?: number }
+  | { type: 'diploRespond'; proposalId: string; accept: boolean }
   | {
       type: 'attack';
       cityId: string;

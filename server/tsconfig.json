@@ -8,5 +8,9 @@
     "noEmit": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src", "../shared"]
+  "include": [
+    "src",
+    "agents",
+    "../shared"
+  ]
 }

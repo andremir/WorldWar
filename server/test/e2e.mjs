@@ -323,6 +323,15 @@ check(true, 'escort delivered joins the destination garrison');
 
 // ---- Sea trade: Harbors at both ends + Merchant Ships to carry cargo ----
 const oran = () => alice.state.me.cities.find((c) => c.name === 'Oran');
+
+// Settling OVERSEAS without a settler fleet (Harbor + Merchant Ship) is rejected.
+await waitFor(alice, (s) => s.me.newCity && s.me.newCity.affordable, 'capital affords a 3rd city', 60000);
+alice.errors.length = 0;
+send(alice, { type: 'found', lat: 35.7, lng: -0.63, cityName: 'Oran' });
+await sleep(600);
+check(alice.errors.some((e) => e.includes('settler fleet')), 'overseas settlement rejected without ships');
+check(!oran(), 'no city appeared across the water');
+
 // Merchant ships need a Harbor; Malaga has one.
 send(alice, { type: 'buildShips', cityId: malagaNow().id, count: 3 });
 await waitFor(alice, () => malagaNow().merchantShips >= 3, 'Malaga launched merchant ships', 60000);
@@ -332,11 +341,13 @@ send(alice, { type: 'buildShips', cityId: madrid().id, count: 1 });
 await sleep(400);
 check(alice.errors.some((e) => e.includes('Harbor')), 'ships need a Harbor');
 
-// Found a 3rd city across the sea (Oran, Algeria).
-await waitFor(alice, (s) => s.me.newCity && s.me.newCity.affordable, 'capital affords a 3rd city', 60000);
+// With the fleet ready, found the 3rd city across the sea (Oran, Algeria).
+const shipsBeforeSettle = malagaNow().merchantShips;
 send(alice, { type: 'found', lat: 35.7, lng: -0.63, cityName: 'Oran' });
 await waitFor(alice, () => oran(), 'Oran founded across the sea', 20000);
 check(oran().coastal === true, 'Oran is coastal');
+await waitFor(alice, () => malagaNow().merchantShips === shipsBeforeSettle - 1, 'settler fleet consumed a ship');
+check(true, 'overseas settlement consumed 1 merchant ship');
 
 // Sea road Malaga↔Oran is rejected until BOTH have a Harbor (Oran has none yet).
 send(alice, { type: 'cityRoad', aCityId: malagaNow().id, bCityId: oran().id });
@@ -465,6 +476,59 @@ const rookie = await new Promise((resolve, reject) => {
   setTimeout(() => reject(new Error('rookie timeout')), 5000);
 });
 check(rookie.needName === true, 'new account with no name is prompted to name its empire');
+
+// ---- Wealth-gated expansion: more gold → more city slots ----
+const ncInfo = alice2.state.me.newCity;
+check(
+  ncInfo && ncInfo.allowed === Math.min(ncInfo.maxCities, 1 + Math.floor(ncInfo.goldHeld / 400)),
+  `city allowance follows the treasury (${ncInfo?.goldHeld}🪙 → ${ncInfo?.allowed} cities allowed)`,
+);
+check(
+  ncInfo && (ncInfo.goldNeeded === 0 || !ncInfo.affordable),
+  'newCity is not affordable while the treasury gate is closed',
+);
+
+// ---- Diplomacy: truce, betrayal (oathbreaker), tribute demand ----
+const alicePid = alice2.welcome.playerId;
+const bobPid = bob.welcome.playerId;
+
+// Bob offers a long truce; Alice sees the proposal and accepts.
+send(bob, { type: 'diplo', toPlayerId: alicePid, kind: 'truce', durationHrs: 100000 });
+await waitFor(alice2, (s) => s.me.diplo.incoming.some((p) => p.kind === 'truce'), 'alice sees truce proposal');
+check(true, 'truce proposal delivered');
+const truceProp = alice2.state.me.diplo.incoming.find((p) => p.kind === 'truce');
+send(alice2, { type: 'diploRespond', proposalId: truceProp.id, accept: true });
+await waitFor(alice2, (s) => s.me.diplo.relations.some((r) => r.playerId === bobPid && r.truceUntil > 0), 'truce in force (alice)');
+await waitFor(bob, (s) => s.me.diplo.relations.some((r) => r.playerId === alicePid && r.truceUntil > 0), 'truce in force (bob)');
+check(true, 'truce accepted and visible to both sides');
+
+// Alice breaks the truce: attack during it is allowed but marks her publicly.
+const aliceMadrid = alice2.state.me.cities.find((c) => c.name === 'Madrid');
+send(alice2, { type: 'train', cityId: aliceMadrid.id, unit: 'militia', count: 3 });
+await waitFor(alice2, (s) => s.me.cities.find((c) => c.id === aliceMadrid.id).units.militia >= 1, 'militia for betrayal');
+send(alice2, { type: 'attack', cityId: aliceMadrid.id, targetType: 'city', targetId: capId(bob), units: { militia: 1 }, intent: 'raid' });
+await waitFor(alice2, (s) => s.me.diplo.oathbreakerUntil > 0, 'alice marked oathbreaker', 5000);
+check(true, 'attacking under a truce marks the attacker an oathbreaker');
+await waitFor(bob, (s) => s.me.reports.some((r) => r.text.includes('BROKE THE TRUCE')), 'bob told of betrayal');
+check(alice2.state.me.diplo.relations.every((r) => r.playerId !== bobPid || r.truceUntil === 0), 'the truce is shattered');
+
+// Bob demands tribute; Alice accepts → auto tribute route pays him.
+send(bob, { type: 'diplo', toPlayerId: alicePid, kind: 'tribute', cargo: { gold: 25 }, durationHrs: 100000 });
+await waitFor(alice2, (s) => s.me.diplo.incoming.some((p) => p.kind === 'tribute'), 'alice sees tribute demand');
+const tribProp = alice2.state.me.diplo.incoming.find((p) => p.kind === 'tribute');
+check(tribProp.cargo && tribProp.cargo.gold === 25, 'demand terms visible (25 gold/trip)');
+send(alice2, { type: 'diploRespond', proposalId: tribProp.id, accept: true });
+await waitFor(alice2, (s) => s.me.supplyRoutes.some((r) => r.kind === 'tribute'), 'tribute route auto-created');
+check(true, 'accepted demand created a standing tribute route');
+await waitFor(bob, (s) => s.me.reports.some((r) => r.text.includes('accepted your tribute demand')), 'bob told demand accepted');
+await waitFor(bob, (s) => s.me.reports.filter((r) => r.text.includes('Received') && r.text.includes('tribute')).length >= 2, 'tribute shipment arrives on repeat', 60000);
+check(true, 'tribute flows automatically from payer to demander');
+
+// Defiance: the payer can cancel — the demander is told.
+const tribRoute = alice2.state.me.supplyRoutes.find((r) => r.kind === 'tribute');
+send(alice2, { type: 'routeCancel', routeId: tribRoute.id });
+await waitFor(bob, (s) => s.me.reports.some((r) => r.text.includes('stopped paying tribute')), 'bob told of defiance');
+check(true, 'payer can defy — demander is notified');
 
 // ---- Admin usage stats (server must run with ADMIN_EMAILS=admin@test.com) ----
 send(alice2, { type: 'adminStats' });

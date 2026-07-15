@@ -3,3 +3,8 @@ dist/
 server/data/
 .env
 .DS_Store
+server/agents/results/
+server/agents/mlflow.db
+server/agents/mlruns/
+server/agents/mlartifacts/
+mlartifacts/

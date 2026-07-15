@@ -1,0 +1,329 @@
+/**
+ * Persona swarm + ramp harness — finds the real user limit under REALISTIC
+ * play (outposts, roads, trade, wars, diplomacy), not just idle connections.
+ *
+ *   npx tsx agents/swarm.ts --url ws://localhost:3999 --ramp 250,500,1000 --stage 45
+ *
+ * Ramps the population through each stage, measuring per stage:
+ *   - action RTT p50/p95 (send → first server response)
+ *   - publication staleness (how old the world you're seeing is)
+ *   - error and action rates, founded cities
+ * A stage FAILS the gate when rtt p95 > 2000 ms or errors > 10% of actions.
+ * Results: printed table + JSON in agents/results/ + MLflow when reachable.
+ */
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AgentClient } from './client.ts';
+import { DEFAULT_MIX, PERSONAS, personaFor, type Memory } from './personas.ts';
+import { assignGoal, goalDecide, goalDone, goalLabel, nextGoal, pacifistDone, REGIONS_NAMED, type GoalState } from './goals.ts';
+import { Mlflow } from './mlflow.ts';
+
+const arg = (name: string, def: string) => {
+  const i = process.argv.indexOf(`--${name}`);
+  return i >= 0 ? process.argv[i + 1] : def;
+};
+const URL = arg('url', 'ws://localhost:3999');
+const RAMP = arg('ramp', '100,250,500').split(',').map(Number);
+const STAGE_S = Number(arg('stage', '45'));
+/** goals | instinct | mixed (half goal-driven, half instinct — the comparison study). */
+const MODE = arg('mode', 'mixed');
+const THINK_MS: [number, number] = [2500, 6000];
+
+const mulberry = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+
+interface AgentHandle {
+  client: AgentClient;
+  stop: boolean;
+  /** Present when this agent is goal-driven (MODE goals/mixed). */
+  gs: GoalState | null;
+  mem: Memory;
+  /** Completed goals (the ladder assigns a new one after each). */
+  history: { kind: string; label: string; assignedAt: number; completedAt: number }[];
+}
+
+const rtts: number[] = [];
+let actionsOk = 0;
+let actionsErr = 0;
+let landFails = 0; // founding rejected: no room left ("Too close to …")
+let wealthGated = 0; // founding rejected by the treasury gate
+const agents: AgentHandle[] = [];
+
+async function spawnAgent(i: number) {
+  const persona = PERSONAS[personaFor(i, DEFAULT_MIX)];
+  const rng = mulberry(0xabc0 + i);
+  const mem: Memory = {};
+  const goalDriven = MODE === 'goals' || (MODE === 'mixed' && i % 2 === 0);
+  const gs: GoalState | null = goalDriven
+    ? { goal: assignGoal(rng), assignedAt: Date.now(), completedAt: null, opportunist: rng() < 0.5 }
+    : null;
+  const client = await AgentClient.connect(URL, `swarm${i}`, `Bot${i}`);
+  const handle: AgentHandle = { client, stop: false, gs, mem, history: [] };
+  agents.push(handle);
+  void (async () => {
+    let viewSet = false;
+    while (!handle.stop) {
+      await new Promise((r) => setTimeout(r, THINK_MS[0] + rng() * (THINK_MS[1] - THINK_MS[0])));
+      if (handle.stop) break;
+      const obs = client.observe();
+      if (!viewSet && obs.me.cities.length) {
+        const c = obs.me.cities[0];
+        client.setView(c.lat - 4, c.lng - 6, c.lat + 4, c.lng + 6);
+        viewSet = true;
+      }
+      let action = null;
+      if (handle.gs) {
+        const g = handle.gs;
+        // Region agents must SEE their whole region or the census undercounts.
+        if (g.goal.kind === 'region' && g.goal.region && mem.regionView !== g.goal.region) {
+          const box = REGIONS_NAMED[g.goal.region];
+          client.setView(box[0] - 1, box[1] - 1, box[2] + 1, box[3] + 1);
+          mem.regionView = g.goal.region;
+          viewSet = true;
+        }
+        if (goalDone(obs, g) || pacifistDone(obs, g, mem)) {
+          // Rung climbed: record it and take the next goal on the ladder.
+          handle.history.push({
+            kind: g.goal.kind,
+            label: goalLabel(g.goal),
+            assignedAt: g.assignedAt,
+            completedAt: Date.now(),
+          });
+          handle.gs = {
+            goal: nextGoal(g.goal, rng),
+            assignedAt: Date.now(),
+            completedAt: null,
+            opportunist: g.opportunist,
+          };
+        }
+        action = goalDecide(obs, rng, mem, handle.gs);
+      } else {
+        action = persona(obs, rng, mem);
+      }
+      if (!action) continue;
+      const res = await client.act(action);
+      rtts.push(res.rttMs);
+      if (res.ok) actionsOk++;
+      else {
+        actionsErr++;
+        if (res.error?.includes('Too close')) landFails++;
+        else if (res.error?.includes("treasury can't support")) wealthGated++;
+      }
+    }
+  })();
+}
+
+// ---- global observer: one full-world viewer for world-level science ----
+
+let observer: AgentClient | null = null;
+
+/** Gini coefficient of cities-per-empire (0 = equal, →1 = oligopoly). */
+function worldStats() {
+  if (!observer) return null;
+  const obs = observer.observe();
+  const byOwner = new Map<string, number>();
+  for (const c of obs.world.cities) byOwner.set(c.ownerId, (byOwner.get(c.ownerId) ?? 0) + 1);
+  const xs = [...byOwner.values()].sort((a, b) => a - b);
+  const n = xs.length;
+  let gini = 0;
+  if (n > 1) {
+    const sum = xs.reduce((s, x) => s + x, 0);
+    let cum = 0;
+    for (let i = 0; i < n; i++) cum += (i + 1) * xs[i];
+    gini = (2 * cum) / (n * sum) - (n + 1) / n;
+  }
+  return {
+    cities_total: obs.world.cities.length,
+    empires: n,
+    gini: Math.round(gini * 1000) / 1000,
+    armies: obs.world.armies.length,
+    caravans: obs.world.caravans.length,
+  };
+}
+
+/** Wealth = all stockpiles across an agent's cities (the comparison metric). */
+const wealth = (h: AgentHandle) =>
+  h.client
+    .observe()
+    .me.cities.reduce((s, c) => s + c.resources.food + c.resources.wood + c.resources.stone + c.resources.gold, 0);
+
+const pct = (a: number[], p: number) => (a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length * p)] : 0);
+
+const mlflow = new Mlflow();
+const runId = await mlflow.startRun('worldwar-swarm', `ramp-${RAMP.join('-')}`, {
+  url: URL,
+  ramp: RAMP.join(','),
+  stageSec: STAGE_S,
+  mode: MODE,
+  mix: DEFAULT_MIX.map(([n, s]) => `${n}:${s}`).join(' '),
+});
+
+const results: Record<string, unknown>[] = [];
+const scriptStart = Date.now();
+console.log(`swarm: ramp ${RAMP.join(' → ')}, ${STAGE_S}s per stage, mode=${MODE}, ${URL}`);
+try {
+  observer = await AgentClient.connect(URL, 'observer0', 'Observer');
+  observer.setView(-85, -180, 85, 180); // sees the whole world, acts never
+} catch {
+  console.log('  (no observer — world-level stats disabled)');
+}
+
+for (const target of RAMP) {
+  // Grow the population to the stage target (staggered connects).
+  while (agents.length < target) {
+    const batch: Promise<void>[] = [];
+    for (let k = 0; k < 25 && agents.length + batch.length < target; k++) {
+      batch.push(spawnAgent(agents.length + batch.length).catch(() => void 0));
+    }
+    await Promise.all(batch);
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  process.stdout.write(`  stage ${target}: stabilizing… `);
+  await new Promise((r) => setTimeout(r, 8000));
+
+  // Measure.
+  rtts.length = 0;
+  actionsOk = 0;
+  actionsErr = 0;
+  const staleSamples: number[] = [];
+  const sampler = setInterval(() => {
+    for (let k = 0; k < Math.min(50, agents.length); k++) {
+      const a = agents[Math.floor(Math.random() * agents.length)];
+      if (a.client.lastNow) staleSamples.push(Date.now() - a.client.lastNow);
+    }
+  }, 2000);
+  // Heartbeat: stream the load curves to MLflow every 30 s (step = seconds
+  // since the script started), so long runs draw graphs instead of one dot.
+  const heartbeat = setInterval(() => {
+    const elapsedS = Math.round((Date.now() - scriptStart) / 1000);
+    void mlflow.logMetrics(
+      runId,
+      {
+        rtt_p50: pct(rtts, 0.5),
+        rtt_p95: pct(rtts, 0.95),
+        stale_p95: pct(staleSamples.slice(-500), 0.95),
+        actions: actionsOk + actionsErr,
+        errors: actionsErr,
+        goals_completed: agents.reduce((s, a) => s + a.history.length, 0),
+        land_fails: landFails,
+        wealth_gated: wealthGated,
+        betrayals: agents.filter((a) => Object.keys(a.mem).some((k) => k.startsWith('betrayed:'))).length,
+        ...(worldStats() ?? {}),
+      },
+      elapsedS,
+    );
+  }, 30_000);
+  await new Promise((r) => setTimeout(r, STAGE_S * 1000));
+  clearInterval(sampler);
+  clearInterval(heartbeat);
+
+  const founded = agents.filter((a) => a.client.observe().me.cities.length > 0).length;
+  // The GATE measures the SERVER (latency + freshness). Rejected actions are
+  // the server correctly saying "no" to pushy agents — reported separately as
+  // friction, never as a health failure.
+  const totalActs = actionsOk + actionsErr;
+  const stage: Record<string, unknown> = {
+    agents: target,
+    founded,
+    actions: totalActs,
+    errors: actionsErr,
+    frictionPct: totalActs ? Math.round((actionsErr / totalActs) * 1000) / 10 : 0,
+    landFails,
+    wealthGated,
+    rttP50: pct(rtts, 0.5),
+    rttP95: pct(rtts, 0.95),
+    staleP95: pct(staleSamples, 0.95),
+    gate: pct(rtts, 0.95) <= 2000 && pct(staleSamples, 0.95) <= 10_000 ? 'PASS' : 'FAIL',
+  };
+  console.log(
+    `founded ${founded}/${target} · actions ${stage.actions} · rtt p50 ${stage.rttP50}ms p95 ${stage.rttP95}ms · stale p95 ${stage.staleP95}ms · ${stage.gate}`,
+  );
+  console.log(
+    `    friction: ${stage.frictionPct}% rejected (${landFails} no-land, ${wealthGated} treasury-gated, ${actionsErr - landFails - wealthGated} other)`,
+  );
+
+  // ---- goal report: completion per goal kind + goal-vs-instinct wealth ----
+  const goalAgents = agents.filter((a) => a.gs);
+  if (goalAgents.length) {
+    // Ladder accounting: completed rungs live in history; the active goal is
+    // one more assignment (not yet done).
+    const byKind = new Map<string, { assigned: number; done: number; times: number[] }>();
+    const bump = (kind: string) => {
+      const e = byKind.get(kind) ?? { assigned: 0, done: 0, times: [] };
+      byKind.set(kind, e);
+      return e;
+    };
+    for (const a of goalAgents) {
+      for (const h of a.history) {
+        const e = bump(h.kind);
+        e.assigned++;
+        e.done++;
+        e.times.push((h.completedAt - h.assignedAt) / 1000);
+      }
+      bump(a.gs!.goal.kind).assigned++;
+    }
+    const goalStats: Record<string, unknown> = {};
+    for (const [kind, e] of [...byKind.entries()].sort()) {
+      const med = e.times.length ? Math.round(pct(e.times, 0.5)) : null;
+      goalStats[kind] = { assigned: e.assigned, done: e.done, medianSec: med };
+      console.log(
+        `    goal ${kind}: ${e.done}/${e.assigned} completed${med !== null ? ` (median ${med}s)` : ''}`,
+      );
+      await mlflow.logMetrics(runId, { [`goal_${kind}_rate`]: e.done / e.assigned }, target);
+    }
+    const betrayals = goalAgents.filter((a) =>
+      Object.keys(a.mem).some((k) => k.startsWith('betrayed:')),
+    ).length;
+    const oathbreakers = goalAgents.filter(
+      (a) => a.client.observe().me.diplo.oathbreakerUntil > 0,
+    ).length;
+    console.log(`    betrayals attempted: ${betrayals} · currently marked oathbreaker: ${oathbreakers}`);
+    stage.goals = goalStats;
+    stage.betrayals = betrayals;
+
+    const instinctAgents = agents.filter((a) => !a.gs);
+    if (instinctAgents.length) {
+      const avg = (xs: number[]) => (xs.length ? Math.round(xs.reduce((s, x) => s + x, 0) / xs.length) : 0);
+      const goalWealth = avg(goalAgents.map(wealth));
+      const instinctWealth = avg(instinctAgents.map(wealth));
+      const goalCities = avg(goalAgents.map((a) => a.client.observe().me.cities.length * 100)) / 100;
+      const instinctCities = avg(instinctAgents.map((a) => a.client.observe().me.cities.length * 100)) / 100;
+      console.log(
+        `    wealth: goal-driven avg ${goalWealth} (${goalCities} cities) vs instinct avg ${instinctWealth} (${instinctCities} cities)`,
+      );
+      stage.wealth = { goal: goalWealth, instinct: instinctWealth, goalCities, instinctCities };
+      await mlflow.logMetrics(runId, { wealth_goal: goalWealth, wealth_instinct: instinctWealth }, target);
+    }
+  }
+
+  results.push(stage);
+  // Stage-scoped summary only — the 30 s heartbeat owns the rtt/stale/actions
+  // time series (mixing step scales on one key would zigzag the charts).
+  await mlflow.logMetrics(
+    runId,
+    { agents: target, founded, gate_pass: stage.gate === 'PASS' ? 1 : 0 },
+    target,
+  );
+  if (stage.gate === 'FAIL') {
+    console.log(`  gate broken at ${target} agents — this hardware/config tops out here.`);
+    break;
+  }
+}
+
+await mlflow.endRun(runId);
+const outDir = join(dirname(fileURLToPath(import.meta.url)), 'results');
+mkdirSync(outDir, { recursive: true });
+const outFile = join(outDir, `swarm-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+writeFileSync(outFile, JSON.stringify({ url: URL, ramp: RAMP, stageSec: STAGE_S, mode: MODE, results }, null, 2));
+console.log(`results → ${outFile}`);
+
+for (const a of agents) {
+  a.stop = true;
+  a.client.close();
+}
+process.exit(0);

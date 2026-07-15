@@ -23,15 +23,25 @@ export const SAVE_MS = 30_000;
 /** Minimum distance between two cities, in km. */
 export const MIN_CITY_DISTANCE_KM = 15;
 
-/** Max cities one player may hold (capital + expansions). */
-export const MAX_CITIES = 4;
+/** Max cities one player may hold: a capital plus up to 20 colonies. */
+export const MAX_CITIES = 21;
+
+/** Every this much gold HELD across the empire unlocks one more city slot. */
+export const GOLD_PER_CITY = 400;
+
+/** Wealth-gated city allowance: more money → more cities (hard cap applies). */
+export function citiesAllowed(goldHeld: number): number {
+  return Math.min(MAX_CITIES, 1 + Math.floor(goldHeld / GOLD_PER_CITY));
+}
 
 /** Max standing supply routes a player may run at once. */
 export const MAX_SUPPLY_ROUTES = 6;
 
 /** Cost to settle another city, paid from your capital. `existing` = cities you already own. */
 export function newCityCost(existing: number): Resources {
-  const m = Math.pow(1.8, existing - 1); // 2nd city (existing=1) → base
+  // 2nd city (existing=1) → base; ×1.35 per additional city keeps colony #20
+  // reachable from a high-level Town Hall's storage instead of impossible.
+  const m = Math.pow(1.35, existing - 1);
   return {
     food: Math.round(600 * m),
     wood: Math.round(800 * m),

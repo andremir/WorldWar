@@ -861,14 +861,17 @@ function renderSidebar() {
       .join('')}</div>`;
   }
 
-  // Expansion control.
+  // Expansion control. Wealth gates the slots: more gold → more cities.
   const nc = state!.me.newCity;
   if (nc && !nc.atCap) {
     html += `<button class="newcity-btn${placingCity ? ' active' : ''}" data-newcity>${
       placingCity
         ? '✕ Cancel — pick a spot on the map'
-        : `＋ Found a new city (${cities.length}/${nc.maxCities})`
+        : `＋ Found a new city (${cities.length}/${nc.allowed} unlocked · max ${nc.maxCities})`
     }</button>`;
+    if (nc.goldNeeded > 0) {
+      html += `<div class="sub dim" style="margin:-4px 0 8px">🪙 Next city slot unlocks when your empire holds ${fmt(nc.goldNeeded)} gold (have ${fmt(nc.goldHeld)}).</div>`;
+    }
   } else if (nc && nc.atCap) {
     html += `<div class="sub dim" style="margin-bottom:8px">🏙 City limit reached (${nc.maxCities}).</div>`;
   }
@@ -1029,12 +1032,13 @@ function renderSidebar() {
     // Standing supply routes (auto-ship on repeat)
     for (const rt of state!.me.supplyRoutes) {
       const amt = costLabel(rt.cargo);
+      const trib = rt.kind === 'tribute';
       html += `<div class="row">
         <div class="info">
-          <div class="name">🔁 ${escapeHtml(rt.fromName)} → ${escapeHtml(rt.toName)}</div>
+          <div class="name">${trib ? '💰' : '🔁'} ${escapeHtml(rt.fromName)} → ${escapeHtml(rt.toName)}${trib ? ' <span class="dim">(tribute)</span>' : ''}</div>
           <div class="sub">${amt} / trip${rt.inFlight ? ' · 🚚 in transit' : ' · idle'}</div>
         </div>
-        <button class="danger" data-route-cancel="${rt.id}">Stop</button>
+        <button class="danger" data-route-cancel="${rt.id}">${trib ? 'Defy' : 'Stop'}</button>
       </div>`;
     }
     html += `<div class="trade-box">
@@ -1054,8 +1058,48 @@ function renderSidebar() {
     </div>`;
   }
 
+  // ---- diplomacy ----
+  const diplo = state!.me.diplo;
+  if (diplo.oathbreakerUntil || diplo.relations.length || diplo.incoming.length || diplo.outgoing.length) {
+    html += '<h3>Diplomacy</h3>';
+    if (diplo.oathbreakerUntil) {
+      html += `<div class="sub" style="color:#e5484d;margin-bottom:6px">🚩 You are marked an OATHBREAKER — every ruler can see it.</div>`;
+    }
+    for (const rel of diplo.relations) {
+      const parts: string[] = [];
+      if (rel.truceUntil) parts.push(rel.truceUntil > 3e15 ? '🕊 permanent peace' : `🕊 truce until ${new Date(rel.truceUntil).toLocaleTimeString()}`);
+      if (rel.tribute) {
+        parts.push(rel.tribute.payerId === myPlayerId ? `💰 you pay ${rel.tribute.cargoTotal}/trip` : `💰 they pay ${rel.tribute.cargoTotal}/trip`);
+      }
+      html += `<div class="row"><div class="info">
+        <div class="name">${escapeHtml(rel.playerName)}</div>
+        <div class="sub">${parts.join(' · ')}</div>
+      </div></div>`;
+    }
+    for (const p of diplo.incoming) {
+      const what =
+        p.kind === 'tribute'
+          ? `demands ${p.cargo ? costLabel(p.cargo) : '?'} per trip for ${p.durationHrs}h`
+          : p.kind === 'peace'
+            ? 'offers permanent peace'
+            : `offers a ${p.durationHrs}h truce`;
+      html += `<div class="row"><div class="info">
+        <div class="name">📨 ${escapeHtml(p.fromName)}</div>
+        <div class="sub">${what}</div>
+      </div>
+      <button data-dip-accept="${p.id}">✓</button>
+      <button class="danger" data-dip-reject="${p.id}">✗</button></div>`;
+    }
+    for (const p of diplo.outgoing) {
+      html += `<div class="row"><div class="info">
+        <div class="name">📤 to ${escapeHtml(p.toName)}</div>
+        <div class="sub">${p.kind} · awaiting answer</div>
+      </div></div>`;
+    }
+  }
+
   html += `<h3>How to play</h3>
-    <div class="sub dim">Claim nodes → caravans haul goods home → raid enemy caravans and capture outposts. Ship resources between your cities (or send tribute to others by clicking their city). Roads speed shipments. Armies can't cross the sea without War Galleys.</div>`;
+    <div class="sub dim">Claim nodes → caravans haul goods home → raid enemy caravans and capture outposts. Ship resources between your cities (or send tribute to others by clicking their city). Click an enemy city for diplomacy: demand tribute, offer truces. Roads speed shipments. Armies can't cross the sea without War Galleys.</div>`;
 
   // Preserve in-progress input values across the periodic re-render.
   const snap: Record<string, string> = {};
@@ -1090,6 +1134,12 @@ function renderSidebar() {
       net.send({ type: 'buildShips', cityId: city.id, count: Number(input.value) });
     };
   }
+  sidebar.querySelectorAll<HTMLButtonElement>('[data-dip-accept]').forEach((btn) => {
+    btn.onclick = () => net.send({ type: 'diploRespond', proposalId: btn.dataset.dipAccept!, accept: true });
+  });
+  sidebar.querySelectorAll<HTMLButtonElement>('[data-dip-reject]').forEach((btn) => {
+    btn.onclick = () => net.send({ type: 'diploRespond', proposalId: btn.dataset.dipReject!, accept: false });
+  });
   sidebar.querySelectorAll<HTMLButtonElement>('[data-focus-node]').forEach((btn) => {
     btn.onclick = () => {
       const n = state!.world.nodes.find((x) => x.id === btn.dataset.focusNode);
@@ -1267,8 +1317,8 @@ function renderCities() {
 function cityPopup(city: CityView, mine: boolean): () => HTMLElement {
   return () => {
     const el = document.createElement('div');
-    el.innerHTML = `<b>${escapeHtml(city.name)}</b><br/>
-      <span class="dim">${mine ? 'Your city' : escapeHtml(city.ownerName)} · size ${city.size}</span>`;
+    el.innerHTML = `<b>${escapeHtml(city.name)}</b>${city.oathbreaker ? ' <span title="This ruler broke a truce">🚩</span>' : ''}<br/>
+      <span class="dim">${mine ? 'Your city' : escapeHtml(city.ownerName)} · size ${city.size}${city.oathbreaker ? ' · <span style="color:#e5484d">oathbreaker</span>' : ''}</span>`;
     if (mine) {
       if (city.id !== selectedCityId) {
         const btn = document.createElement('button');
@@ -1285,9 +1335,39 @@ function cityPopup(city: CityView, mine: boolean): () => HTMLElement {
     } else {
       attackForm(el, 'city', city.id, '⚔️ Attack city');
       tributeForm(el, city);
+      diploForm(el, city);
     }
     return el;
   };
+}
+
+/** Diplomacy with another empire: demand tribute, offer a truce, offer peace. */
+function diploForm(el: HTMLElement, target: CityView) {
+  const wrap = document.createElement('div');
+  wrap.className = 'popup-attack';
+  wrap.innerHTML =
+    `<div class="dim" style="margin:6px 0 2px">🕊 Diplomacy with ${escapeHtml(target.ownerName)}:</div>` +
+    `<div class="unit-row"><span>Demand 🪙</span><input type="number" min="1" value="100" data-dip-gold /></div>` +
+    `<div class="unit-row"><span>Duration (game h)</span><input type="number" min="1" value="72" data-dip-hrs /></div>` +
+    `<button data-dip="tribute" style="width:100%;margin-top:4px">💰 Demand tribute</button>` +
+    `<button data-dip="truce" class="secondary" style="width:100%;margin-top:4px">🕊 Offer truce</button>` +
+    `<button data-dip="peace" class="secondary" style="width:100%;margin-top:4px">🕊 Offer permanent peace</button>`;
+  wrap.querySelectorAll<HTMLButtonElement>('[data-dip]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const kind = btn.dataset.dip as 'tribute' | 'truce' | 'peace';
+      const durationHrs = Number(wrap.querySelector<HTMLInputElement>('[data-dip-hrs]')!.value) || 72;
+      const gold = Number(wrap.querySelector<HTMLInputElement>('[data-dip-gold]')!.value) || 0;
+      net.send({
+        type: 'diplo',
+        toPlayerId: target.ownerId,
+        kind,
+        durationHrs,
+        ...(kind === 'tribute' ? { cargo: { gold } } : {}),
+      });
+      map.closePopup();
+    });
+  });
+  el.appendChild(wrap);
 }
 
 /** Send tribute (resources) to another player's city. */
