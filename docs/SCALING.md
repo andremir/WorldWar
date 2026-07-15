@@ -141,11 +141,14 @@ and world staleness p95 ≤ 10 s.
 | Two-machine (agents on Mac mini over LAN) | PASS (rtt p95 300 ms) | FAIL (rtt p95 6.5 s) |
 | Two-machine, generator sharded 3 processes | PASS | FAIL (rtt p95 6.3 s) |
 | Two-machine, **12 gateways** instead of 8 | PASS (rtt p95 465 ms) | FAIL (rtt p95 ~4 s) |
+| Two-machine, generator sharded 2 processes, fresh world | PASS | **PASS at 1500** (rtt p95 1.7 s), FAIL at 2000 (rtt p95 8.3 s) |
 
 Findings:
-- **The ceiling is real and server-side**: ~1,000–1,300 concurrent *actively
-  playing* agents per box. Moving the load generator off-machine and sharding
-  it into 3 processes changed nothing; the knee is not a test artifact.
+- **The ceiling is real and server-side**: ~1,000–1,500 concurrent *actively
+  playing* agents per box (best run: 1,500 passed on a fresh world, 2,000
+  failed with sim still healthy — tick p95 24 ms, pub p95 75 ms at 2,002
+  sessions, gateways at ~400% combined CPU). Moving the load generator
+  off-machine and sharding it changed little; the knee is not a test artifact.
 - **The simulation is NOT the bottleneck**: at the knee the sim's tick p95 was
   10–30 ms and full publication cost 40–60 ms per 2 s cycle (2%–3% duty).
 - **The wall is the gateway tier**, and adding gateways on the same box does
