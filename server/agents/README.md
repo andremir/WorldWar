@@ -128,6 +128,16 @@ deterrence, discovered not designed. (Correction from review: the lineup did
 not include trader or turtle, so "DQN beat the personas" means it beat FARMER
 and WARLORD only, after 25 episodes; it needs 10–100× more training.)
 
+**Rules v3 arena (5-way, 30 episodes × 40 steps, 2026-07-15):** trader Elo
+1372 (340.7 ±10.5, 20 wins) > goal-ladder 1226 (236.9 ±41.4, 10 wins) >
+turtle 955 > farmer 887 > **warlord 560 (85.0 ±3.4, 0 wins)** — turtle vs
+farmer statistically inseparable. Despite rules v3's cheaper-to-profit
+raiding (65% loot, defender exponent 1.8), war still does not pay at a
+40-step horizon: armies cost upfront, and early-game neighbors are too poor
+to loot. Open balance question: test longer horizons (raiding *rich* empires)
+before concluding war is structurally dominated; at this horizon the arena
+says build economy, not soldiers.
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?
