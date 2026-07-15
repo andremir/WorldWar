@@ -82,6 +82,16 @@ const mirror = {
   nodeIdx: new GeoIndex(),
   citiesByOwner: new Map<string, string[]>(),
   outpostsByOwner: new Map<string, string[]>(),
+  // Content fingerprints, computed ONCE per publication. Per-session diffing
+  // compares these integers instead of re-stringifying every visible entity
+  // for every session (the old per-session hashView was the gateway's main
+  // CPU cost at high session counts). Masked army/caravan views are pure
+  // functions of (raw entity, viewer), so the raw hash is a valid proxy.
+  cityHash: new Map<string, number>(),
+  nodeHash: new Map<string, number>(),
+  armyHash: new Map<string, number>(),
+  caravanHash: new Map<string, number>(),
+  roadsHash: 0,
 };
 
 function applyPub(pub: Pub) {
@@ -96,22 +106,31 @@ function applyPub(pub: Pub) {
   mirror.me = new Map(Object.entries(pub.me));
   mirror.cityIdx = new GeoIndex();
   mirror.citiesByOwner = new Map();
+  mirror.cityHash = new Map();
   for (const c of pub.world.cities) {
     mirror.cityIdx.insert(c.id, c.lat, c.lng);
+    mirror.cityHash.set(c.id, hashView(c));
     const arr = mirror.citiesByOwner.get(c.ownerId);
     if (arr) arr.push(c.id);
     else mirror.citiesByOwner.set(c.ownerId, [c.id]);
   }
   mirror.nodeIdx = new GeoIndex();
   mirror.outpostsByOwner = new Map();
+  mirror.nodeHash = new Map();
   for (const n of pub.world.nodes) {
     mirror.nodeIdx.insert(n.id, n.lat, n.lng);
+    mirror.nodeHash.set(n.id, hashView(n));
     if (n.outpost) {
       const arr = mirror.outpostsByOwner.get(n.outpost.ownerId);
       if (arr) arr.push(n.id);
       else mirror.outpostsByOwner.set(n.outpost.ownerId, [n.id]);
     }
   }
+  mirror.armyHash = new Map();
+  for (const a of pub.world.armies) mirror.armyHash.set(a.id, hashView(a));
+  mirror.caravanHash = new Map();
+  for (const v of pub.world.caravans) mirror.caravanHash.set(v.id, hashView(v));
+  mirror.roadsHash = hashView(pub.world.roads);
   for (const s of sessions) {
     if (!s.playerId) continue;
     const me = mirror.me.get(s.playerId);
@@ -164,12 +183,15 @@ function hashView(view: unknown): number {
 function diffClass<T extends { id: string }>(
   views: T[],
   cached: Map<string, number>,
+  hashes: Map<string, number>,
 ): { upsert: T[]; remove: string[] } {
   const upsert: T[] = [];
   const seen = new Set<string>();
   for (const v of views) {
     seen.add(v.id);
-    const h = hashView(v);
+    // Precomputed once per pub; fall back to hashing only for entities that
+    // slipped in outside a pub (defensive — merge points keep hashes fresh).
+    const h = hashes.get(v.id) ?? hashView(v);
     if (cached.get(v.id) !== h) {
       upsert.push(v);
       cached.set(v.id, h);
@@ -190,7 +212,7 @@ function diffClass<T extends { id: string }>(
  * payload contains only entities inside the (padded) view — plus everything
  * the player owns, so their empire stays fully visible/manageable.
  */
-function buildState(session: Session, now: number): StateMsg {
+function buildState(session: Session, now: number, includeRoads = true): StateMsg {
   const pid = session.playerId!;
   const v = session.view ? padView(session.view) : null;
 
@@ -235,19 +257,24 @@ function buildState(session: Session, now: number): StateMsg {
   for (const c of mirror.caravans.values()) {
     if (!v || c.ownerId === pid || pathInView(c.path, v)) caravans.push(maskCaravan(c, pid));
   }
-  const roads = !v
-    ? mirror.roads
-    : mirror.roads.filter(
-        (r) =>
-          r.ownerId === pid ||
-          pathInView(
-            r.path ?? [
-              { lat: r.fromLat, lng: r.fromLng },
-              { lat: r.toLat, lng: r.toLng },
-            ],
-            v,
-          ),
-      );
+  // Road filtering runs only when the global road set changed (or on full
+  // snapshots) — the viewport is fixed for a cache's lifetime, so unchanged
+  // global roads ⇒ unchanged filtered roads.
+  const roads = !includeRoads
+    ? []
+    : !v
+      ? mirror.roads
+      : mirror.roads.filter(
+          (r) =>
+            r.ownerId === pid ||
+            pathInView(
+              r.path ?? [
+                { lat: r.fromLat, lng: r.fromLng },
+                { lat: r.toLat, lng: r.toLng },
+              ],
+              v,
+            ),
+        );
 
   const me: MeBlock = session.me ?? {
     playerId: pid,
@@ -277,7 +304,8 @@ function pushState(session: Session, now = Date.now()) {
   // pushed at it. Skipping BEFORE diffing keeps the delta cache consistent —
   // the skipped changes ride along in the next push.
   if (session.ws.bufferedAmount > 2_000_000) return;
-  const full = buildState(session, now);
+  const roadsChanged = !session.cache || session.cache.roadsHash !== mirror.roadsHash;
+  const full = buildState(session, now, roadsChanged);
 
   if (!session.cache) {
     const cache: DeltaCache = {
@@ -285,25 +313,23 @@ function pushState(session: Session, now = Date.now()) {
       nodes: new Map(),
       armies: new Map(),
       caravans: new Map(),
-      roadsHash: hashView(full.world.roads),
+      roadsHash: mirror.roadsHash,
     };
-    for (const c of full.world.cities) cache.cities.set(c.id, hashView(c));
-    for (const n of full.world.nodes) cache.nodes.set(n.id, hashView(n));
-    for (const a of full.world.armies) cache.armies.set(a.id, hashView(a));
-    for (const v of full.world.caravans) cache.caravans.set(v.id, hashView(v));
+    for (const c of full.world.cities) cache.cities.set(c.id, mirror.cityHash.get(c.id) ?? hashView(c));
+    for (const n of full.world.nodes) cache.nodes.set(n.id, mirror.nodeHash.get(n.id) ?? hashView(n));
+    for (const a of full.world.armies) cache.armies.set(a.id, mirror.armyHash.get(a.id) ?? hashView(a));
+    for (const v of full.world.caravans) cache.caravans.set(v.id, mirror.caravanHash.get(v.id) ?? hashView(v));
     session.cache = cache;
     send(session.ws, full);
     return;
   }
 
   const c = session.cache;
-  const cities = diffClass(full.world.cities, c.cities);
-  const nodes = diffClass(full.world.nodes, c.nodes);
-  const armies = diffClass(full.world.armies, c.armies);
-  const caravans = diffClass(full.world.caravans, c.caravans);
-  const roadsHash = hashView(full.world.roads);
-  const roadsChanged = roadsHash !== c.roadsHash;
-  c.roadsHash = roadsHash;
+  const cities = diffClass(full.world.cities, c.cities, mirror.cityHash);
+  const nodes = diffClass(full.world.nodes, c.nodes, mirror.nodeHash);
+  const armies = diffClass(full.world.armies, c.armies, mirror.armyHash);
+  const caravans = diffClass(full.world.caravans, c.caravans, mirror.caravanHash);
+  c.roadsHash = mirror.roadsHash;
 
   send(session.ws, {
     type: 'delta',
@@ -431,10 +457,19 @@ async function handleMessage(session: Session, msg: ClientMsg) {
   // Fold the actor's fresh entities into the mirror and push immediately —
   // everyone else picks the change up on the next publication.
   if (res.own) {
-    for (const a of res.own.armies) mirror.armies.set(a.id, a);
-    for (const v of res.own.caravans) mirror.caravans.set(v.id, v);
+    for (const a of res.own.armies) {
+      mirror.armies.set(a.id, a);
+      mirror.armyHash.set(a.id, hashView(a));
+    }
+    for (const v of res.own.caravans) {
+      mirror.caravans.set(v.id, v);
+      mirror.caravanHash.set(v.id, hashView(v));
+    }
   }
-  if (res.roads) mirror.roads = res.roads;
+  if (res.roads) {
+    mirror.roads = res.roads;
+    mirror.roadsHash = hashView(res.roads);
+  }
   if (res.me) session.me = res.me;
   pushState(session, res.now);
 }
