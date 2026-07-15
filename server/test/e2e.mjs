@@ -569,5 +569,12 @@ const aliceRow2 = statsMsg2.players.find((p) => p.name === 'Alice');
 check(aliceRow2.online === false, 'disconnect marks the player offline');
 check(aliceRow2.totalOnlineMs > 0 && aliceRow2.sessions.length >= 1, 'session duration banked on disconnect');
 
+// ---- server stats endpoint (PORT+1) ----
+const stats = await (await fetch('http://localhost:4000/stats')).json();
+check(
+  stats.sessions >= 1 && stats.world.cities >= 5 && typeof stats.tickP95 === 'number',
+  `stats endpoint reports vitals (${stats.sessions} sessions, ${stats.world.cities} cities, tick p95 ${stats.tickP95.toFixed(1)}ms)`,
+);
+
 console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);

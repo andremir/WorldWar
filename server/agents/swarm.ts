@@ -199,8 +199,28 @@ for (const target of RAMP) {
   }, 2000);
   // Heartbeat: stream the load curves to MLflow every 30 s (step = seconds
   // since the script started), so long runs draw graphs instead of one dot.
-  const heartbeat = setInterval(() => {
+  // SERVER vitals ride along (from its /stats endpoint) so client latency and
+  // sim/pub health sit on the same x-axis — bottlenecks become attributable.
+  const statsUrl = URL.replace(/^ws/, 'http').replace(/:(\d+)$/, (_, p) => `:${Number(p) + 1}`) + '/stats';
+  const heartbeat = setInterval(async () => {
     const elapsedS = Math.round((Date.now() - scriptStart) / 1000);
+    let srv: Record<string, number> = {};
+    try {
+      const s = (await (await fetch(statsUrl, { signal: AbortSignal.timeout(3000) })).json()) as {
+        sessions: number; tickP50: number; tickP95: number; pubP50: number; pubP95: number;
+        simRssMb: number; gwRssMb: number[]; world: { cities: number };
+      };
+      srv = {
+        srv_sessions: s.sessions,
+        srv_tick_p95: s.tickP95,
+        srv_pub_p95: s.pubP95,
+        srv_rss_mb: s.simRssMb,
+        srv_gw_rss_mb: s.gwRssMb.length ? Math.max(...s.gwRssMb) : 0,
+        srv_cities: s.world.cities,
+      };
+    } catch {
+      /* stats endpoint unreachable (older server) — client metrics still log */
+    }
     void mlflow.logMetrics(
       runId,
       {
@@ -213,6 +233,7 @@ for (const target of RAMP) {
         land_fails: landFails,
         wealth_gated: wealthGated,
         betrayals: agents.filter((a) => Object.keys(a.mem).some((k) => k.startsWith('betrayed:'))).length,
+        ...srv,
         ...(worldStats() ?? {}),
       },
       elapsedS,

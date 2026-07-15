@@ -72,7 +72,7 @@ const METHODS: MethodSpec[] = [
     icon: '🐝',
     desc: 'Load & behavior study: rule/goal agents play a real server. Finds user limits and world dynamics (Gini, war intensity, land scarcity).',
     mlflowExperiment: 'worldwar-swarm',
-    charts: ['rtt_p95', 'stale_p95', 'goals_completed', 'gini', 'armies', 'actions', 'land_fails', 'betrayals'],
+    charts: ['rtt_p95', 'srv_tick_p95', 'srv_pub_p95', 'stale_p95', 'goals_completed', 'gini', 'armies', 'srv_rss_mb', 'land_fails', 'betrayals'],
     needsTestServer: true,
     params: [
       { key: 'agents', label: 'Agents', type: 'number', default: 300 },

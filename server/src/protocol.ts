@@ -33,6 +33,8 @@ export interface Pub {
 export type GwToSim =
   // Gateway finished booting; the primary starts accepting once all are ready.
   | { t: 'gwReady' }
+  // Periodic self-report for the primary's /stats endpoint.
+  | { t: 'gwStats'; rssMb: number }
   // A socket authenticated as a (possibly new) identity. `name` is only used
   // to create a brand-new empire.
   | { t: 'login'; reqId: number; sid: string; uid: string; email: string | null; name: string | null }

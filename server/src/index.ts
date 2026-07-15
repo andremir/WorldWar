@@ -14,6 +14,7 @@
  */
 import { type ChildProcess, fork } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -387,6 +388,10 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
     if (readyCount >= GATEWAYS && !listening) startListening();
     return;
   }
+  if (m.t === 'gwStats') {
+    gwRss.set(gwIndex, m.rssMb);
+    return;
+  }
   if (m.t === 'sessionEnd') {
     bankSession(m.sid, now);
     return;
@@ -530,12 +535,54 @@ function startListening() {
 const METRICS = process.env.METRICS === '1';
 const tickDurations: number[] = [];
 const pubDurations: number[] = [];
-const p95 = (a: number[]) => (a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length * 0.95)] : 0);
+const pct = (a: number[], p: number) => (a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length * p)] : 0);
+const p95 = (a: number[]) => pct(a, 0.95);
+
+// ---- stats endpoint: the server's own vitals for harnesses/dashboards ----
+// Rolling windows are kept regardless of METRICS (the cost is two array pushes
+// per second); METRICS only controls console printing. Localhost-only.
+const gwRss = new Map<number, number>();
+const STATS_PORT = Number(process.env.STATS_PORT ?? PORT + 1);
+http
+  .createServer((req, res) => {
+    if (req.url !== '/stats') {
+      res.writeHead(404);
+      return res.end();
+    }
+    const w = game.world;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        sessions: liveSessions.size,
+        tickP50: pct(tickDurations, 0.5),
+        tickP95: p95(tickDurations),
+        pubP50: pct(pubDurations, 0.5),
+        pubP95: p95(pubDurations),
+        simRssMb: Math.round(process.memoryUsage.rss() / 1048576),
+        gwRssMb: [...gwRss.values()],
+        world: {
+          players: Object.keys(w.players).length,
+          cities: Object.keys(w.cities).length,
+          nodes: Object.keys(w.nodes).length,
+          armies: Object.keys(w.armies).length,
+          caravans: Object.keys(w.caravans).length,
+          roads: Object.keys(w.cityRoads).length,
+        },
+        uptimeS: Math.round(process.uptime()),
+      }),
+    );
+  })
+  .listen(STATS_PORT, '127.0.0.1');
+
+const record = (arr: number[], v: number) => {
+  arr.push(v);
+  if (arr.length > 1200) arr.splice(0, arr.length - 1200);
+};
 
 setInterval(() => {
   const t0 = performance.now();
   game.tick(Date.now());
-  if (METRICS) tickDurations.push(performance.now() - t0);
+  record(tickDurations, performance.now() - t0);
 }, TICK_MS);
 
 setInterval(() => {
@@ -544,18 +591,18 @@ setInterval(() => {
   for (const gw of gateways) {
     if (gw?.connected) gw.send(pub);
   }
-  if (METRICS) pubDurations.push(performance.now() - t0);
+  record(pubDurations, performance.now() - t0);
 }, BROADCAST_MS);
 
 setInterval(() => saveWorld(game.world), SAVE_MS);
 
 if (METRICS) {
+  // Print over the recent window only (the arrays are shared with /stats,
+  // which wants a rolling window — don't clear them).
   setInterval(() => {
     console.log(
-      `[metrics] sessions=${liveSessions.size} tick p95=${p95(tickDurations).toFixed(1)}ms pub p95=${p95(pubDurations).toFixed(1)}ms`,
+      `[metrics] sessions=${liveSessions.size} tick p95=${p95(tickDurations.slice(-10)).toFixed(1)}ms pub p95=${p95(pubDurations.slice(-5)).toFixed(1)}ms`,
     );
-    tickDurations.length = 0;
-    pubDurations.length = 0;
   }, 10_000);
 }
 

@@ -424,4 +424,11 @@ process.on('message', (m: SimToGw | { t: 'conn' }, handle) => {
 // Orphaned by the primary (crash or dev-mode restart) → exit with it.
 process.on('disconnect', () => process.exit(0));
 
+// Feed the primary's /stats endpoint.
+setInterval(() => {
+  if (process.connected) {
+    process.send!({ t: 'gwStats', rssMb: Math.round(process.memoryUsage.rss() / 1048576) });
+  }
+}, 10_000);
+
 process.send!({ t: 'gwReady' });
