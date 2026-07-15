@@ -16,6 +16,7 @@
  */
 import { type ChildProcess, fork } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,7 +79,11 @@ export class WorldWarEnv {
   readonly epochMs: number;
   readonly maxSteps: number;
   readonly weights: RewardWeights;
-  readonly port: number;
+  /** Current episode's server port. OS-assigned per reset() unless pinned via
+   * opts.port — a fixed random range collides when several envs run at once
+   * (arena + gym bridge), silently cross-connecting their worlds. */
+  port: number;
+  private readonly portPinned: number | null;
   readonly autoFound: boolean;
   /** Paths of the current episode's artifacts (world snapshot + WAL). */
   worldFile = '';
@@ -97,7 +102,8 @@ export class WorldWarEnv {
       : (opts.epochMs ?? 1500);
     this.maxSteps = opts.maxSteps ?? 100;
     this.weights = { ...DEFAULT_WEIGHTS, ...opts.rewardWeights };
-    this.port = opts.port ?? 4100 + Math.floor(Math.random() * 800);
+    this.portPinned = opts.port ?? null;
+    this.port = this.portPinned ?? 0; // real port leased in reset()
     this.autoFound = opts.autoFound ?? true;
   }
 
@@ -116,11 +122,26 @@ export class WorldWarEnv {
     return s;
   }
 
+  /** Lease an OS-assigned free port (bind :0, read it back, release). */
+  private static freePort(): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const probe = createServer();
+      probe.once('error', reject);
+      probe.listen(0, '127.0.0.1', () => {
+        const addr = probe.address();
+        if (addr === null || typeof addr === 'string') return reject(new Error('no port from probe'));
+        probe.close(() => resolve(addr.port));
+      });
+    });
+  }
+
   async reset(): Promise<Observation[]> {
     await this.close();
+    this.port = this.portPinned ?? (await WorldWarEnv.freePort());
     const dir = mkdtempSync(join(tmpdir(), 'worldwar-env-'));
     this.worldFile = join(dir, 'world.json');
     this.walFile = join(dir, 'wal.log');
+    let serverDied: string | null = null;
     this.server = fork(SERVER_ENTRY, {
       env: {
         ...process.env,
@@ -136,11 +157,16 @@ export class WorldWarEnv {
       stdio: 'ignore',
     });
 
+    this.server.once('exit', (code, signal) => {
+      serverDied = `env server exited early (code=${code} signal=${signal})`;
+    });
+
     // Wait for the server to accept connections.
     const url = `ws://localhost:${this.port}`;
     const deadline = Date.now() + 30_000;
     for (let i = 0; i < this.n; i++) {
       for (;;) {
+        if (serverDied) throw new Error(serverDied);
         try {
           this.clients[i] = await AgentClient.connect(url, `env${i}`, `Env${i}`, 4000);
           break;
