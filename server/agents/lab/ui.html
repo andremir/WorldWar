@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>WorldWar Lab</title>
+<style>
+  :root { --bg:#0b0e14; --panel:#10141c; --border:rgba(255,255,255,.12); --text:#e8eaf0; --dim:#9aa3b2; --accent:#f0b429; --ok:#46a758; --bad:#e5484d; --blue:#4aa3d6; }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:var(--bg); color:var(--text); font-family:-apple-system,'Segoe UI',Roboto,sans-serif; font-size:14px; }
+  header { display:flex; align-items:center; gap:14px; padding:12px 20px; background:var(--panel); border-bottom:1px solid var(--border); }
+  header h1 { font-size:17px; color:var(--accent); }
+  header .dim { color:var(--dim); font-size:12px; }
+  nav { display:flex; gap:4px; margin-left:24px; }
+  nav button { background:none; border:1px solid transparent; color:var(--dim); padding:6px 14px; border-radius:8px; cursor:pointer; font-size:13px; }
+  nav button.active { color:var(--accent); border-color:var(--accent); background:rgba(240,180,41,.08); }
+  main { padding:20px; max-width:1280px; margin:0 auto; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(360px,1fr)); gap:14px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:16px; }
+  .card h3 { font-size:14px; margin-bottom:4px; }
+  .card .desc { color:var(--dim); font-size:12px; line-height:1.45; margin-bottom:10px; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:5px 0; font-size:13px; }
+  .row label { color:var(--dim); }
+  input,select { background:#0e1219; border:1px solid var(--border); border-radius:6px; color:var(--text); padding:5px 8px; font-size:13px; width:130px; }
+  input[type=checkbox] { width:auto; }
+  button.go { width:100%; margin-top:10px; background:var(--accent); border:none; color:#1a1408; font-weight:700; padding:8px; border-radius:8px; cursor:pointer; }
+  button.go:hover { filter:brightness(1.1); }
+  button.mini { background:none; border:1px solid var(--border); color:var(--dim); border-radius:6px; padding:3px 10px; cursor:pointer; font-size:12px; }
+  button.mini:hover { color:var(--text); border-color:var(--dim); }
+  button.danger { color:#f2b8ba; border-color:rgba(229,72,77,.5); }
+  .status { font-size:11px; padding:2px 8px; border-radius:99px; font-weight:700; }
+  .s-running { background:rgba(70,167,88,.15); color:#7bd88f; }
+  .s-queued { background:rgba(240,180,41,.15); color:var(--accent); }
+  .s-scheduled { background:rgba(74,163,214,.15); color:var(--blue); }
+  .s-done { background:rgba(255,255,255,.08); color:var(--dim); }
+  .s-failed,.s-stopped { background:rgba(229,72,77,.15); color:#f2b8ba; }
+  .log { background:#07090d; border-radius:8px; padding:8px 10px; font-family:ui-monospace,Menlo,monospace; font-size:11px; color:#9fb3c8; max-height:170px; overflow:auto; white-space:pre-wrap; margin-top:8px; }
+  .charts { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:10px; margin-top:10px; }
+  .chart { background:#0d1118; border:1px solid var(--border); border-radius:8px; padding:8px; }
+  .chart .t { font-size:11px; color:var(--dim); margin-bottom:2px; display:flex; justify-content:space-between; }
+  .chart .v { color:var(--accent); font-weight:700; }
+  svg { width:100%; height:64px; display:block; }
+  .empty { color:var(--dim); padding:40px; text-align:center; }
+  .pill { font-size:11px; color:var(--dim); border:1px solid var(--border); border-radius:99px; padding:2px 9px; }
+  .warn { color:#f2b8ba; font-size:12px; margin-top:6px; }
+  .selbar { display:flex; gap:8px; align-items:center; margin-bottom:12px; color:var(--dim); font-size:12px; }
+  h2 { font-size:15px; margin:18px 0 10px; color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>🧪 WorldWar Lab</h1>
+  <nav>
+    <button data-tab="launch" class="active">Launch</button>
+    <button data-tab="live">Live</button>
+    <button data-tab="results">Results</button>
+    <button data-tab="server">Server</button>
+  </nav>
+  <span style="flex:1"></span>
+  <span class="dim" id="hdr-info"></span>
+</header>
+<main id="main"></main>
+<script>
+let S = null;               // /api/state
+const chartCache = {};      // metricKey+runId → history
+const runOfExp = {};        // expId → mlflow run info
+let tab = 'launch';
+let selectedRuns = [];      // results comparison
+const $ = (s) => document.querySelector(s);
+
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  tab = b.dataset.tab;
+  document.querySelectorAll('nav button').forEach(x => x.classList.toggle('active', x === b));
+  render(true);
+});
+
+async function api(path, body) {
+  const r = await fetch(path, body ? { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body) } : undefined);
+  return r.json();
+}
+const mlflow = (path, method, payload) => api('/api/mlflow', { path, method: method ?? 'GET', payload });
+
+async function refresh() {
+  try { S = await api('/api/state'); } catch { return; }
+  $('#hdr-info').textContent = `${S.experiments.filter(e=>e.status==='running').length} running · cap ${S.maxConcurrent} · MLflow ${S.mlflow.replace('http://','')} · game server ${S.testServer.running ? 'UP :' + S.testServer.port : 'down'}`;
+  render();
+}
+
+function fmtT(t) { return t ? new Date(t).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : '—'; }
+function dur(e) {
+  const end = e.endedAt ?? Date.now();
+  if (!e.startedAt) return '';
+  const s = Math.round((end - e.startedAt)/1000);
+  return s < 90 ? s + 's' : Math.round(s/60) + 'm';
+}
+function esc(x){ return String(x).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';'); }
+
+// ---- charts: tiny hand-rolled SVG lines ----
+function sparkline(points, color) {
+  if (!points || points.length < 2) return '<svg></svg>';
+  const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const W = 280, H = 64, pad = 3;
+  const px = x => pad + (W-2*pad) * (x1===x0 ? 0.5 : (x-x0)/(x1-x0));
+  const py = y => H-pad - (H-2*pad) * (y1===y0 ? 0.5 : (y-y0)/(y1-y0));
+  const d = points.map((p,i) => (i?'L':'M') + px(p[0]).toFixed(1) + ' ' + py(p[1]).toFixed(1)).join(' ');
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><path d="${d}" fill="none" stroke="${color}" stroke-width="1.6"/></svg>`;
+}
+function multiline(series) { // [{points, color, label}]
+  const all = series.flatMap(s => s.points);
+  if (all.length < 2) return '<svg></svg>';
+  const xs = all.map(p=>p[0]), ys = all.map(p=>p[1]);
+  const x0=Math.min(...xs), x1=Math.max(...xs), y0=Math.min(...ys), y1=Math.max(...ys);
+  const W=560,H=120,pad=4;
+  const px=x=>pad+(W-2*pad)*(x1===x0?0.5:(x-x0)/(x1-x0));
+  const py=y=>H-pad-(H-2*pad)*(y1===y0?0.5:(y-y0)/(y1-y0));
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="height:120px">` +
+    series.map(s => `<path d="${s.points.map((p,i)=>(i?'L':'M')+px(p[0]).toFixed(1)+' '+py(p[1]).toFixed(1)).join(' ')}" fill="none" stroke="${s.color}" stroke-width="1.6"/>`).join('') + '</svg>';
+}
+
+async function findRun(exp) {
+  if (runOfExp[exp.id]) return runOfExp[exp.id];
+  const m = S.methods.find(x => x.id === exp.method);
+  if (!m) return null;
+  const byName = await mlflow(`experiments/get-by-name?experiment_name=${encodeURIComponent(m.mlflowExperiment)}`);
+  const expId = byName.experiment && byName.experiment.experiment_id;
+  if (!expId) return null;
+  const runs = await mlflow('runs/search', 'POST', { experiment_ids:[expId], max_results: 8, order_by:['attributes.start_time DESC'] });
+  const cand = (runs.runs ?? []).find(r => exp.startedAt && r.info.start_time >= exp.startedAt - 90_000);
+  if (cand) runOfExp[exp.id] = cand;
+  return cand ?? null;
+}
+async function history(runId, key) {
+  const ck = runId + '|' + key;
+  const r = await mlflow(`metrics/get-history?run_id=${runId}&metric_key=${encodeURIComponent(key)}`);
+  const pts = (r.metrics ?? []).map(m => [m.step, m.value]);
+  if (pts.length) chartCache[ck] = pts;
+  return chartCache[ck] ?? pts;
+}
+
+// ---- tabs ----
+// Forms must NOT be rebuilt on every poll (it wipes what you're typing), so
+// Launch/Server only re-render when their underlying data changes.
+const lastSig = { launch: '', server: '' };
+function render(force = false) {
+  if (!S) return;
+  if (tab === 'launch') {
+    const sig = S.testServer.running + '|' + JSON.stringify(S.artifacts);
+    if (force || sig !== lastSig.launch) { lastSig.launch = sig; renderLaunch(); }
+  } else if (tab === 'live') renderLive();
+  else if (tab === 'results') renderResults();
+  else {
+    const sig = S.testServer.running + '|' + (S.testServer.logTail || []).join('¦');
+    if (force || sig !== lastSig.server) { lastSig.server = sig; renderServer(); }
+  }
+}
+
+function renderLaunch() {
+  $('#main').innerHTML = '<div class="grid">' + S.methods.map(m => {
+    const disabled = m.needsTestServer && !S.testServer.running;
+    const artifactWarn =
+      (m.id === 'arena' && (!S.artifacts.genome || !S.artifacts.brain))
+        ? `<div class="warn">missing: ${!S.artifacts.genome ? 'genome (run Evolution) ' : ''}${!S.artifacts.brain ? 'brain (run DQN)' : ''}</div>` : '';
+    return `<div class="card">
+      <h3>${m.icon} ${esc(m.title)}</h3>
+      <div class="desc">${esc(m.desc)}</div>
+      ${m.params.map(p => `<div class="row"><label>${esc(p.label)}</label>` + (
+        p.type === 'select' ? `<select data-m="${m.id}" data-k="${p.key}">${p.options.map(o=>`<option ${o===p.default?'selected':''}>${o}</option>`).join('')}</select>`
+        : p.type === 'checkbox' ? `<input type="checkbox" data-m="${m.id}" data-k="${p.key}" ${p.default?'checked':''}/>`
+        : `<input type="${p.type}" value="${p.default}" data-m="${m.id}" data-k="${p.key}"/>`
+      ) + '</div>').join('')}
+      <div class="row"><label>Schedule (optional)</label><input type="datetime-local" data-m="${m.id}" data-k="__startAt"/></div>
+      ${m.needsTestServer ? `<div class="${disabled?'warn':'desc'}">${disabled ? '⚠ needs the managed game server — Server tab' : '✓ uses the managed game server'}</div>` : ''}
+      ${artifactWarn}
+      <button class="go" data-launch="${m.id}" ${disabled?'disabled':''}>Launch${''}</button>
+    </div>`;
+  }).join('') + '</div>';
+
+  document.querySelectorAll('[data-launch]').forEach(b => b.onclick = async () => {
+    const id = b.dataset.launch;
+    const params = {};
+    let startAt = null;
+    document.querySelectorAll(`[data-m="${id}"]`).forEach(el => {
+      const v = el.type === 'checkbox' ? el.checked : el.value;
+      if (el.dataset.k === '__startAt') { if (el.value) startAt = el.value; }
+      else params[el.dataset.k] = v;
+    });
+    const r = await api('/api/launch', { method: id, params, startAt });
+    if (r.error) alert(r.error);
+    else { tab = 'live'; document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x.dataset.tab==='live')); await refresh(); }
+  });
+}
+
+async function renderLive() {
+  const active = S.experiments.filter(e => ['running','queued','scheduled'].includes(e.status));
+  if (!active.length) { $('#main').innerHTML = '<div class="empty">Nothing running. Launch something!</div>'; return; }
+  let html = '';
+  for (const e of active) {
+    const m = S.methods.find(x => x.id === e.method) ?? {icon:'❓',title:e.method,charts:[]};
+    html += `<div class="card" style="margin-bottom:14px">
+      <div class="row"><h3>${m.icon} ${esc(m.title)} <span class="pill">${e.id}</span></h3>
+        <span><span class="status s-${e.status}">${e.status.toUpperCase()}</span>
+        <button class="mini danger" data-stop="${e.id}">✕ stop</button></span></div>
+      <div class="desc">${esc(JSON.stringify(e.params))} · started ${fmtT(e.startedAt)}${e.startAt && e.status==='scheduled' ? ' · fires ' + new Date(e.startAt).toLocaleString() : ''} · ${dur(e)}</div>
+      <div class="charts" id="charts-${e.id}"></div>
+      <div class="log">${e.logTail.slice(-10).map(esc).join('\n') || '…'}</div>
+    </div>`;
+  }
+  $('#main').innerHTML = html;
+  document.querySelectorAll('[data-stop]').forEach(b => b.onclick = async () => { await api('/api/stop', { id: b.dataset.stop }); refresh(); });
+
+  // Live charts (async fill).
+  for (const e of active.filter(x => x.status === 'running')) {
+    const m = S.methods.find(x => x.id === e.method);
+    if (!m || !m.charts.length) continue;
+    const run = await findRun(e).catch(() => null);
+    if (!run) continue;
+    const box = document.getElementById('charts-' + e.id);
+    if (!box) continue;
+    let inner = '';
+    for (const key of m.charts) {
+      const pts = await history(run.info.run_id, key).catch(() => []);
+      if (pts.length < 2) continue;
+      inner += `<div class="chart"><div class="t"><span>${esc(key)}</span><span class="v">${(+pts[pts.length-1][1]).toLocaleString(undefined,{maximumFractionDigits:2})}</span></div>${sparkline(pts, '#f0b429')}</div>`;
+    }
+    box.innerHTML = inner;
+  }
+}
+
+async function renderResults() {
+  const past = S.experiments.filter(e => ['done','failed','stopped'].includes(e.status));
+  const colors = ['#f0b429','#4aa3d6','#7bd88f','#e5484d','#c792ea'];
+  let html = `<div class="selbar">Select runs (same method) to overlay: <span id="cmp-hint">${selectedRuns.length} selected</span>
+    <button class="mini" id="cmp-clear">clear</button></div><div id="cmp"></div>`;
+  html += '<div class="grid">' + (past.length ? past.map(e => {
+    const m = S.methods.find(x => x.id === e.method) ?? {icon:'❓',title:e.method};
+    const headline = e.logTail.filter(l => /LEADERBOARD|champion|per-bot|wealth:|eval:|gate|results →/.test(l)).slice(-4);
+    return `<div class="card">
+      <div class="row"><h3><input type="checkbox" data-sel="${e.id}" ${selectedRuns.includes(e.id)?'checked':''}/> ${m.icon} ${esc(m.title)} <span class="pill">${e.id}</span></h3>
+        <span class="status s-${e.status}">${e.status.toUpperCase()}</span></div>
+      <div class="desc">${esc(JSON.stringify(e.params))} · ${fmtT(e.startedAt)} → ${fmtT(e.endedAt)} (${dur(e)})</div>
+      <div class="log">${headline.map(esc).join('\n') || (e.logTail.slice(-3).map(esc).join('\n') || 'no output captured')}</div>
+    </div>`;
+  }).join('') : '<div class="empty">No finished runs yet.</div>') + '</div>';
+  $('#main').innerHTML = html;
+
+  document.querySelectorAll('[data-sel]').forEach(b => b.onchange = () => {
+    const id = b.dataset.sel;
+    selectedRuns = b.checked ? [...selectedRuns, id] : selectedRuns.filter(x => x !== id);
+    renderResults();
+  });
+  $('#cmp-clear').onclick = () => { selectedRuns = []; renderResults(); };
+
+  // Comparison overlay: first chart metric of the shared method.
+  if (selectedRuns.length >= 2) {
+    const exps = selectedRuns.map(id => S.experiments.find(e => e.id === id)).filter(Boolean);
+    const method = S.methods.find(x => x.id === exps[0].method);
+    if (method && exps.every(e => e.method === method.id) && method.charts.length) {
+      const series = [];
+      for (let i = 0; i < exps.length; i++) {
+        const run = await findRun(exps[i]).catch(() => null);
+        if (!run) continue;
+        const pts = await history(run.info.run_id, method.charts[0]).catch(() => []);
+        if (pts.length >= 2) series.push({ points: pts, color: colors[i % colors.length], label: exps[i].id });
+      }
+      if (series.length >= 2) {
+        $('#cmp').innerHTML = `<div class="card" style="margin-bottom:14px"><h3>Overlay: ${esc(method.charts[0])} (${series.map((s,i)=>`<span style="color:${s.color}">${esc(s.label)}</span>`).join(' vs ')})</h3>${multiline(series)}</div>`;
+      }
+    } else if (exps.length >= 2) {
+      $('#cmp').innerHTML = '<div class="warn">Select runs of the SAME method to overlay.</div>';
+    }
+  }
+}
+
+function renderServer() {
+  const t = S.testServer;
+  $('#main').innerHTML = `<div class="card" style="max-width:560px">
+    <h3>🎮 Managed test game server ${t.running ? '<span class="status s-running">UP :' + t.port + '</span>' : '<span class="status s-stopped">DOWN</span>'}</h3>
+    <div class="desc">Swarm and LLM experiments play on this server (ALLOW_TEST_AUTH, metrics on). Watch it live at <b>http://localhost:5173</b> if the game client dev server points here.</div>
+    <div class="row"><label>Game speed ×</label><input id="srv-speed" type="number" value="${t.params.speed}"/></div>
+    <div class="row"><label>Gateways</label><input id="srv-gw" type="number" value="${t.params.gateways}"/></div>
+    <div class="row"><label>Fresh world</label><input id="srv-fresh" type="checkbox" checked/></div>
+    ${t.running
+      ? '<button class="go" style="background:var(--bad);color:#fff" id="srv-stop">Stop server</button>'
+      : '<button class="go" id="srv-start">Start server</button>'}
+    <div class="log">${(t.logTail ?? []).map(esc).join('\n') || '…'}</div>
+  </div>`;
+  const start = $('#srv-start'), stop = $('#srv-stop');
+  if (start) start.onclick = async () => { await api('/api/server/start', { speed:+$('#srv-speed').value, gateways:+$('#srv-gw').value, fresh:$('#srv-fresh').checked }); setTimeout(refresh, 800); };
+  if (stop) stop.onclick = async () => { await api('/api/server/stop', {}); setTimeout(refresh, 500); };
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

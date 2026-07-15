@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lab": "tsx agents/lab/lab.ts"
   },
   "dependencies": {
     "firebase-admin": "^14.1.0",

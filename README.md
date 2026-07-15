@@ -130,6 +130,7 @@ node test/marches.mjs 200   # 2d gate: 200 long-range attacks — pathfinding in
 - **LLM strategists** (`strategists.ts`): Claude Haiku sets each empire's strategy at a slow cadence; personas execute it (~$0.05–0.10 per agent-hour).
 - **WorldWarEnv** (`env.ts`) + **tournaments**: Gym-style `reset()/step()` environment with configurable rewards; every episode's WAL doubles as a deterministic action dataset (`export-episode.mjs`).
 - **MLflow tracking** (`mlflow.ts`): swarm stages and tournament reward curves log to any `MLFLOW_TRACKING_URI` (start one with `mlflow server --backend-store-uri sqlite:///mlflow.db`).
+- **🧪 The Lab** (`cd server && npm run lab` → http://127.0.0.1:4600): a web control room — launch any experiment from a form (with queueing and scheduling), watch live charts stream from MLflow, compare past runs, and start/stop a managed test game server. No CLI required.
 
 ## Roadmap to "world-size"
 

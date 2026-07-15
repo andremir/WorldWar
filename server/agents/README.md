@@ -1,5 +1,24 @@
 # WorldWar AI Agents — load testing & game research
 
+## 🧪 The Lab (web control room — start here)
+
+```bash
+cd server && npm run lab     # → http://127.0.0.1:4600
+```
+
+Everything below is launchable from a browser instead of CLI flags:
+- **Launch** — every method as a form (swarm, arena, evolution, DQN training,
+  LLM war), with optional *scheduling*; runs queue under a concurrency cap.
+- **Live** — running experiments with streaming logs and **live charts**
+  (pulled from MLflow every few seconds, no manual refresh).
+- **Results** — finished runs with headline output; select two runs of the
+  same method to **overlay their curves**.
+- **Server** — start/stop a managed test game server (speed, gateways, fresh
+  world) that swarm/LLM experiments target; watch it at localhost:5173.
+
+The Lab binds to 127.0.0.1 and persists its history in `results/lab-state.json`.
+On a cloud box it must sit behind the same admin gate as the game's admin panel.
+
 Everything here talks to the server over the normal WebSocket protocol using
 test tokens, so the target server must run with `ALLOW_TEST_AUTH=1` (never in
 production). Run all commands from `server/`.
