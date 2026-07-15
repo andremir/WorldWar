@@ -35,10 +35,10 @@ HIDDEN = 64
 
 
 class QNet(nn.Module):
-    def __init__(self):
+    def __init__(self, obs_dim=OBS_DIM, n_actions=N_ACTIONS):
         super().__init__()
-        self.l1 = nn.Linear(OBS_DIM, HIDDEN)
-        self.l2 = nn.Linear(HIDDEN, N_ACTIONS)
+        self.l1 = nn.Linear(obs_dim, HIDDEN)
+        self.l2 = nn.Linear(HIDDEN, n_actions)
 
     def forward(self, x):
         return self.l2(torch.relu(self.l1(x)))
@@ -55,10 +55,20 @@ def export_json(net, path):
         json.dump(out, f)
 
 
+def masked_argmax(q, mask):
+    """Highest-Q LEGAL action (illegal moves are never offered to the game)."""
+    q = q.clone()
+    q[~torch.tensor(mask)] = -1e9
+    return int(q.argmax())
+
+
 def run(episodes, steps, eval_episodes, seed=7):
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     env = WorldWarEnv(steps=steps)
-    net, target = QNet(), QNet()
+    obs, info = env.reset()
+    obs_dim, n_actions = len(obs), env.action_space.n
+    print(f"env: obs_dim={obs_dim}, n_actions={n_actions} (masked)", flush=True)
+    net, target = QNet(obs_dim, n_actions), QNet(obs_dim, n_actions)
     target.load_state_dict(net.state_dict())
     opt = torch.optim.Adam(net.parameters(), lr=1e-3)
     buf = deque(maxlen=20_000)
@@ -70,17 +80,23 @@ def run(episodes, steps, eval_episodes, seed=7):
                            "gamma": gamma, "batch": batch})
 
     step_total = 0
+    idle_actions = 0
     for ep in range(episodes):
-        obs, _ = env.reset()
+        obs, info = env.reset()
+        mask = info["action_mask"]
         ep_reward, losses = 0.0, []
         done = False
         while not done:
+            legal = [i for i, ok in enumerate(mask) if ok]
             if random.random() < eps:
-                action = random.randrange(N_ACTIONS)
+                action = random.choice(legal)
             else:
                 with torch.no_grad():
-                    action = int(net(torch.tensor(obs)).argmax())
-            nobs, reward, done, _, _ = env.step(action)
+                    action = masked_argmax(net(torch.tensor(obs)), mask)
+            if action == 0:
+                idle_actions += 1
+            nobs, reward, done, _, info = env.step(action)
+            mask = info["action_mask"]
             buf.append((obs, action, reward, nobs, done))
             obs = nobs
             ep_reward += reward
@@ -109,17 +125,20 @@ def run(episodes, steps, eval_episodes, seed=7):
             mlflow.log_metrics({"ep_reward": ep_reward, "epsilon": eps,
                                 "loss": float(np.mean(losses)) if losses else 0.0}, step=ep)
 
-    # Greedy evaluation vs a random policy, same conditions.
+    # Greedy evaluation vs a random policy, same conditions (both masked).
     def rollout(pick):
-        obs, _ = env.reset()
+        obs, info = env.reset()
+        mask = info["action_mask"]
         total, done = 0.0, False
         while not done:
-            obs, r, done, _, _ = env.step(pick(obs))
+            obs, r, done, _, info = env.step(pick(obs, mask))
+            mask = info["action_mask"]
             total += r
         return total
 
-    greedy = [rollout(lambda o: int(net(torch.tensor(o)).argmax())) for _ in range(eval_episodes)]
-    rand = [rollout(lambda o: random.randrange(N_ACTIONS)) for _ in range(eval_episodes)]
+    greedy = [rollout(lambda o, m: masked_argmax(net(torch.tensor(o)), m)) for _ in range(eval_episodes)]
+    rand = [rollout(lambda o, m: random.choice([i for i, ok in enumerate(m) if ok])) for _ in range(eval_episodes)]
+    print(f"idle-action rate during training: {idle_actions / max(1, step_total) * 100:.1f}%", flush=True)
     print(f"eval: DQN {np.mean(greedy):.1f} vs random {np.mean(rand):.1f}  "
           f"({(np.mean(greedy) / max(1e-9, np.mean(rand)) - 1) * 100:+.0f}%)", flush=True)
     if run_ctx:

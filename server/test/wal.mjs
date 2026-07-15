@@ -143,6 +143,38 @@ await waitFor(b, (s) => s.me.cities[0].buildings.barracks >= 1, 'queued upgrade 
 check(b.state.world.nodes.length === nodesBefore, `deterministic node spawns (${b.state.world.nodes.length} = ${nodesBefore})`);
 
 b.ws.close();
+server.killTree('SIGKILL');
+await sleep(1500);
+
+console.log('— phase 3: kill the INSTANT an action is acknowledged —');
+// The brutal version of the durability claim: an ack means the action is on
+// disk, so SIGKILL issued synchronously upon receiving the ack must never
+// lose it. No sleeps, no grace period.
+server = startServer();
+await server.ready;
+const c = await connect('crash2', 'AckCrash');
+const ackOk = await new Promise((resolve) => {
+  c.ws.on('message', (raw) => {
+    const m = JSON.parse(raw.toString());
+    if (m.type === 'ack' && m.aid === 'kill-1') {
+      server.killTree('SIGKILL'); // die before this handler even returns
+      resolve(m.ok);
+    }
+  });
+  c.ws.send(JSON.stringify({ type: 'found', lat: 51.5, lng: -0.12, cityName: 'AckCity', aid: 'kill-1' }));
+  setTimeout(() => resolve(null), 10000);
+});
+check(ackOk === true, 'action acknowledged (durable) right before SIGKILL');
+c.ws.close();
+await sleep(1500);
+
+server = startServer();
+await server.ready;
+const d = await connect('crash2', 'X');
+check(d.welcome.name === 'AckCrash', 'player from ack-instant crash recovered');
+await waitFor(d, (s) => s.me.cities.length === 1, 'acknowledged city survived the crash');
+check(d.state.me.cities[0]?.name === 'AckCity', 'zero acknowledged-action loss: AckCity exists after replay');
+d.ws.close();
 server.killTree('SIGTERM');
 await sleep(500);
 

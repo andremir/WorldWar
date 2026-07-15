@@ -23,6 +23,12 @@ export const SAVE_MS = 30_000;
 /** Minimum distance between two cities, in km. */
 export const MIN_CITY_DISTANCE_KM = 15;
 
+/**
+ * Bump on ANY change to game rules/balance so research runs are comparable:
+ * two results with different RULES_VERSION must never be pooled.
+ */
+export const RULES_VERSION = 2;
+
 /** Max cities one player may hold: a capital plus up to 20 colonies. */
 export const MAX_CITIES = 21;
 

@@ -18,6 +18,7 @@ import { AgentClient } from './client.ts';
 import { DEFAULT_MIX, PERSONAS, personaFor, type Memory } from './personas.ts';
 import { assignGoal, goalDecide, goalDone, goalLabel, nextGoal, pacifistDone, REGIONS_NAMED, type GoalState } from './goals.ts';
 import { Mlflow } from './mlflow.ts';
+import { metaParams, runMeta } from './meta.ts';
 
 const arg = (name: string, def: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -28,7 +29,15 @@ const RAMP = arg('ramp', '100,250,500').split(',').map(Number);
 const STAGE_S = Number(arg('stage', '45'));
 /** goals | instinct | mixed (half goal-driven, half instinct — the comparison study). */
 const MODE = arg('mode', 'mixed');
-const THINK_MS: [number, number] = [2500, 6000];
+/** Agent decision cadence in GAME-MINUTES (logical time). Two runs at
+ * different server speeds then expose agents to the SAME number of decisions
+ * per game-day — the research-validity fix for wall-clock cadence. */
+const THINK_GAME_MIN: [number, number] = [
+  Number(arg('thinkMin', '60')),
+  Number(arg('thinkMax', '120')),
+];
+let THINK_MS: [number, number] = [2500, 6000]; // resolved once gameSpeed is known
+let SERVER_META: { gameSpeed?: number; rulesVersion?: number } = {};
 
 const mulberry = (seed: number) => () => {
   seed = (seed + 0x6d2b79f5) | 0;
@@ -154,24 +163,47 @@ const wealth = (h: AgentHandle) =>
 
 const pct = (a: number[], p: number) => (a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length * p)] : 0);
 
-const mlflow = new Mlflow();
-const runId = await mlflow.startRun('worldwar-swarm', `ramp-${RAMP.join('-')}`, {
-  url: URL,
-  ramp: RAMP.join(','),
-  stageSec: STAGE_S,
-  mode: MODE,
-  mix: DEFAULT_MIX.map(([n, s]) => `${n}:${s}`).join(' '),
-});
-
-const results: Record<string, unknown>[] = [];
-const scriptStart = Date.now();
-console.log(`swarm: ramp ${RAMP.join(' → ')}, ${STAGE_S}s per stage, mode=${MODE}, ${URL}`);
 try {
   observer = await AgentClient.connect(URL, 'observer0', 'Observer');
   observer.setView(-85, -180, 85, 180); // sees the whole world, acts never
 } catch {
   console.log('  (no observer — world-level stats disabled)');
 }
+
+// Resolve logical cadence against the server's real speed.
+try {
+  const statsUrl = URL.replace(/^ws/, 'http').replace(/:(\d+)$/, (_, p) => `:${Number(p) + 1}`) + '/stats';
+  const st = (await (await fetch(statsUrl, { signal: AbortSignal.timeout(3000) })).json()) as {
+    gameSpeed: number;
+    rulesVersion: number;
+  };
+  SERVER_META = st;
+  THINK_MS = [
+    (THINK_GAME_MIN[0] * 60_000) / st.gameSpeed,
+    (THINK_GAME_MIN[1] * 60_000) / st.gameSpeed,
+  ];
+  console.log(
+    `cadence: ${THINK_GAME_MIN[0]}-${THINK_GAME_MIN[1]} game-min between decisions = ${Math.round(THINK_MS[0])}-${Math.round(THINK_MS[1])}ms real at ${st.gameSpeed}x (rules v${st.rulesVersion})`,
+  );
+} catch {
+  console.log(`  (stats endpoint unreachable — falling back to wall-clock cadence ${THINK_MS[0]}-${THINK_MS[1]}ms)`);
+}
+
+const mlflow = new Mlflow();
+const META = runMeta({ gameSpeed: SERVER_META.gameSpeed });
+const runId = await mlflow.startRun('worldwar-swarm', `ramp-${RAMP.join('-')}`, {
+  url: URL,
+  ramp: RAMP.join(','),
+  stageSec: STAGE_S,
+  mode: MODE,
+  thinkGameMin: THINK_GAME_MIN.join('-'),
+  mix: DEFAULT_MIX.map(([n, s]) => `${n}:${s}`).join(' '),
+  ...metaParams(META),
+});
+
+const results: Record<string, unknown>[] = [];
+const scriptStart = Date.now();
+console.log(`swarm: ramp ${RAMP.join(' → ')}, ${STAGE_S}s per stage, mode=${MODE}, ${URL}`);
 
 for (const target of RAMP) {
   // Grow the population to the stage target (staggered connects).
@@ -208,12 +240,16 @@ for (const target of RAMP) {
     try {
       const s = (await (await fetch(statsUrl, { signal: AbortSignal.timeout(3000) })).json()) as {
         sessions: number; tickP50: number; tickP95: number; pubP50: number; pubP95: number;
+        pubViewsP95: number; pubMeP95: number; pubSendP95: number;
         simRssMb: number; gwRssMb: number[]; world: { cities: number };
       };
       srv = {
         srv_sessions: s.sessions,
         srv_tick_p95: s.tickP95,
         srv_pub_p95: s.pubP95,
+        srv_pub_views_p95: s.pubViewsP95,
+        srv_pub_me_p95: s.pubMeP95,
+        srv_pub_send_p95: s.pubSendP95,
         srv_rss_mb: s.simRssMb,
         srv_gw_rss_mb: s.gwRssMb.length ? Math.max(...s.gwRssMb) : 0,
         srv_cities: s.world.cities,
@@ -340,7 +376,7 @@ await mlflow.endRun(runId);
 const outDir = join(dirname(fileURLToPath(import.meta.url)), 'results');
 mkdirSync(outDir, { recursive: true });
 const outFile = join(outDir, `swarm-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
-writeFileSync(outFile, JSON.stringify({ url: URL, ramp: RAMP, stageSec: STAGE_S, mode: MODE, results }, null, 2));
+writeFileSync(outFile, JSON.stringify({ meta: META, url: URL, ramp: RAMP, stageSec: STAGE_S, mode: MODE, thinkGameMin: THINK_GAME_MIN, results }, null, 2));
 console.log(`results → ${outFile}`);
 
 for (const a of agents) {

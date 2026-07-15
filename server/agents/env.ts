@@ -31,11 +31,21 @@ export interface RewardWeights {
   outposts: number;
   /** Per unit of army headcount (garrisons). */
   units: number;
-  /** Flat bonus per step for still having at least one city. */
+  /** Per building LEVEL across the empire — investment must not read as loss. */
+  buildings: number;
+  /** Added to the reward EVERY step while ≥1 city survives (not part of the
+   * score — a constant score term would cancel in delta rewards). */
   survival: number;
 }
 
-const DEFAULT_WEIGHTS: RewardWeights = { resources: 0.001, cities: 25, outposts: 5, units: 0.5, survival: 1 };
+const DEFAULT_WEIGHTS: RewardWeights = {
+  resources: 0.001,
+  cities: 25,
+  outposts: 5,
+  units: 0.5,
+  buildings: 3,
+  survival: 1,
+};
 
 export interface EnvOptions {
   players?: number;
@@ -94,9 +104,11 @@ export class WorldWarEnv {
       s += w.cities;
       s += (c.resources.food + c.resources.wood + c.resources.stone + c.resources.gold) * w.resources;
       s += (c.units.militia + c.units.knight + c.units.catapult + c.units.galley) * w.units;
+      // Net worth, not just liquidity: built levels are invested wealth.
+      s += Object.values(c.buildings).reduce((x, lv) => x + lv, 0) * w.buildings;
+      s += c.merchantShips * w.units;
     }
     s += obs.world.nodes.filter((n) => n.outpost?.ownerId === obs.playerId).length * w.outposts;
-    if (obs.me.cities.length > 0) s += w.survival;
     return s;
   }
 
@@ -156,7 +168,11 @@ export class WorldWarEnv {
     this.steps++;
     const obs = this.clients.map((c) => c.observe());
     const scores = obs.map((o) => this.score(o));
-    const rewards = scores.map((s, i) => s - (this.lastScores[i] ?? 0));
+    // Delta reward + a per-step survival bonus (added here, NOT in score():
+    // a constant score term would difference away to zero).
+    const rewards = scores.map(
+      (s, i) => s - (this.lastScores[i] ?? 0) + (obs[i].me.cities.length > 0 ? this.weights.survival : 0),
+    );
     this.lastScores = scores;
     return { obs, rewards, done: this.steps >= this.maxSteps };
   }

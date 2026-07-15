@@ -230,6 +230,94 @@ export const MACROS: Macro[] = [
     },
   },
   {
+    name: 'build_harbor',
+    apply(obs) {
+      for (const city of obs.me.cities) {
+        const u = city.upgrades.harbor;
+        if (city.coastal && u && !u.locked && u.affordable && !city.buildQueue) {
+          return { type: 'upgrade', cityId: city.id, building: 'harbor' };
+        }
+      }
+      return null;
+    },
+  },
+  {
+    name: 'build_ships',
+    apply(obs) {
+      for (const city of obs.me.cities) {
+        if ((city.buildings.harbor ?? 0) >= 1 && !city.shipBuild) {
+          return { type: 'buildShips', cityId: city.id, count: 2 };
+        }
+      }
+      return null;
+    },
+  },
+  {
+    name: 'open_route',
+    apply(obs) {
+      if (obs.me.cities.length < 2) return null;
+      const [a, b] = obs.me.cities;
+      if (obs.me.supplyRoutes.some((r) => r.kind === 'transfer')) return null;
+      return { type: 'routeCreate', fromCityId: a.id, toCityId: b.id, cargo: { food: 30, wood: 20 } };
+    },
+  },
+  {
+    name: 'raid_caravan',
+    apply(obs, _rng, mem) {
+      const c = capital(obs);
+      if (!c || garrison(obs) < 4) return null;
+      const target = obs.world.caravans.find((v) => v.ownerId !== obs.playerId);
+      if (!target) return null;
+      mem.everAttacked = true;
+      return {
+        type: 'attack',
+        cityId: c.id,
+        targetType: 'caravan',
+        targetId: target.id,
+        units: { militia: Math.min(6, garrison(obs)) },
+      };
+    },
+  },
+  {
+    name: 'raze_road',
+    apply(obs, _rng, mem) {
+      const c = capital(obs);
+      if (!c || garrison(obs) < 4) return null;
+      const road = obs.world.roads.find((r) => r.ownerId && r.ownerId !== obs.playerId && r.id);
+      if (!road?.id) return null;
+      mem.everAttacked = true;
+      return {
+        type: 'attack',
+        cityId: c.id,
+        targetType: 'road',
+        targetId: road.id,
+        units: { militia: Math.min(6, garrison(obs)) },
+      };
+    },
+  },
+  {
+    name: 'conquer_leader',
+    apply(obs, _rng, mem) {
+      const c = capital(obs);
+      if (!c || (c.units.catapult ?? 0) < 2 || garrison(obs) < 12) return null;
+      if (obs.me.newCity?.atCap) return null;
+      const counts = new Map<string, number>();
+      for (const x of obs.world.cities) if (x.ownerId !== obs.playerId) counts.set(x.ownerId, (counts.get(x.ownerId) ?? 0) + 1);
+      const leader = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+      const target = leader ? obs.world.cities.find((x) => x.ownerId === leader && km(c.lat, c.lng, x.lat, x.lng) < 3000) : null;
+      if (!target) return null;
+      mem.everAttacked = true;
+      return {
+        type: 'attack',
+        cityId: c.id,
+        targetType: 'city',
+        targetId: target.id,
+        units: { militia: Math.floor(garrison(obs) / 2), catapult: c.units.catapult },
+        intent: 'conquer',
+      };
+    },
+  },
+  {
     name: 'accept_proposal',
     apply(obs) {
       const p = obs.me.diplo.incoming[0];
@@ -293,10 +381,38 @@ export function encodeObs(obs: Observation): number[] {
     obs.me.diplo.oathbreakerUntil > obs.now ? 1 : 0,
     clamp(obs.world.armies.length / 30),
     clamp(obs.world.caravans.length / 60),
+    // ---- v2 features: naval, logistics, queues, threats ----
+    clamp((cap?.buildings.harbor ?? 0) / 5),
+    clamp(obs.me.cities.reduce((s, c2) => s + c2.merchantShips, 0) / 10),
+    clamp(units.g / 10 + (cap?.coastal ? 0.5 : 0)), // naval readiness incl. coastal access
+    clamp(obs.world.caravans.filter((v) => v.ownerId === obs.playerId).length / 8),
+    clamp(obs.world.caravans.filter((v) => v.ownerId !== obs.playerId).length / 20),
+    obs.me.cities.some((c2) => c2.buildQueue) ? 1 : 0,
+    obs.me.cities.some((c2) => c2.trainQueue.length > 0) ? 1 : 0,
+    cap
+      ? clamp(obs.world.armies.filter((a) => a.ownerId !== obs.playerId && km(cap.lat, cap.lng, a.path[a.path.length - 1]?.lat ?? 0, a.path[a.path.length - 1]?.lng ?? 0) < 400).length / 5)
+      : 0, // incoming threat: enemy armies heading somewhere near my capital
   ];
 }
 
-export const OBS_DIM = 24;
+export const OBS_DIM = 32;
+
+/**
+ * Legal-action mask: mask[i] is true when MACROS[i] would produce an action
+ * right now. Computed against COPIES of memory so probing has no side
+ * effects. Learners must never be offered a move the game will refuse.
+ */
+export function legalMask(obs: Observation, mem: Memory): boolean[] {
+  const probeRng: Rng = () => 0.5; // determinism: nullness must not depend on rng
+  return MACROS.map((m) => {
+    if (m.name === 'idle') return true;
+    try {
+      return m.apply(obs, probeRng, { ...mem }) !== null;
+    } catch {
+      return false;
+    }
+  });
+}
 
 // ---- adapters: everything becomes a Policy ----
 

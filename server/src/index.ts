@@ -20,7 +20,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { ClientMsg } from '../../shared/types.ts';
-import { BROADCAST_MS, GAME_SPEED, SAVE_MS, TICK_MS } from './defs.ts';
+import { BROADCAST_MS, GAME_SPEED, RULES_VERSION, SAVE_MS, TICK_MS } from './defs.ts';
 import { attackRouteQuery, emptyStats, emptyWorld, Game, type RouteHint, type World } from './game.ts';
 import { PathPool } from './pathpool.ts';
 import type { GwToSim, MeBlock, Pub, SimToGw } from './protocol.ts';
@@ -56,11 +56,38 @@ const PATH_WORKERS = Math.max(0, Number(process.env.PATH_WORKERS ?? 2));
 const DATA_DIR = join(SRC_DIR, '..', 'data');
 const SAVE_FILE = process.env.WORLD_FILE ?? join(DATA_DIR, 'world.json');
 
+/** Newest world schema this build reads/writes. */
+const WORLD_SCHEMA_V = 1;
+
 function loadWorld(): World {
-  if (existsSync(SAVE_FILE)) {
+  // Fail CLOSED: a corrupted snapshot must never silently become a fresh
+  // world for a persistent game. Try the snapshot, then its .bak; if both
+  // exist but neither parses, refuse to boot (ALLOW_FRESH_WORLD=1 overrides).
+  const candidates = [SAVE_FILE, SAVE_FILE + '.bak'];
+  let lastError: unknown = null;
+  for (const file of candidates) {
+    if (!existsSync(file)) continue;
     try {
-      const world = JSON.parse(readFileSync(SAVE_FILE, 'utf8')) as World;
-      world.nodes ??= {};
+      return migrateWorld(JSON.parse(readFileSync(file, 'utf8')) as World, file);
+    } catch (err) {
+      lastError = err;
+      console.error(`World load failed for ${file}:`, err);
+    }
+  }
+  if (lastError && process.env.ALLOW_FRESH_WORLD !== '1') {
+    console.error('Refusing to start with a fresh world over corrupted saves. Set ALLOW_FRESH_WORLD=1 to override.');
+    process.exit(1);
+  }
+  return emptyWorld();
+}
+
+function migrateWorld(world: World, file: string): World {
+  const v = (world as { v?: number }).v ?? 1;
+  if (v > WORLD_SCHEMA_V) {
+    throw new Error(`world schema v${v} is newer than this build (v${WORLD_SCHEMA_V})`);
+  }
+  (world as { v?: number }).v = WORLD_SCHEMA_V;
+  world.nodes ??= {};
       world.caravans ??= {};
       world.cityRoads ??= {};
       world.supplyRoutes ??= {};
@@ -120,15 +147,10 @@ function loadWorld(): World {
         (p as { stats?: unknown }).stats ??= emptyStats();
         (p as { oathbreakerUntil?: number }).oathbreakerUntil ??= 0;
       }
-      console.log(
-        `Loaded world: ${Object.keys(world.players).length} players, ${Object.keys(world.cities).length} cities`,
-      );
-      return world;
-    } catch (err) {
-      console.error('Failed to load world save, starting fresh:', err);
-    }
-  }
-  return emptyWorld();
+  console.log(
+    `Loaded world (${file}): ${Object.keys(world.players).length} players, ${Object.keys(world.cities).length} cities`,
+  );
+  return world;
 }
 
 // ---- persistence (snapshot serialization runs in a worker — 2d) ----
@@ -162,6 +184,7 @@ function saveWorld(world: World) {
 function saveWorldSync(world: World) {
   const tmp = SAVE_FILE + '.tmp';
   writeFileSync(tmp, JSON.stringify(world));
+  if (existsSync(SAVE_FILE)) renameSync(SAVE_FILE, SAVE_FILE + '.bak');
   renameSync(tmp, SAVE_FILE);
   wal.rotate();
 }
@@ -232,7 +255,7 @@ const wal = new Wal(process.env.WAL_FILE ?? join(DATA_DIR, 'wal.log'));
     try {
       game.tick(e.t); // advance due events to the entry's original moment
       if (e.k === 'newp' && e.u) {
-        if (!game.findByUid(e.u.uid)) game.createPlayer(e.u.uid, e.u.email, e.u.name);
+        if (!game.findByUid(e.u.uid)) game.createPlayer(e.u.uid, e.u.email, e.u.name, e.t);
       } else if (e.k === 'act' && e.p && e.m) {
         applyAction(e.p, e.m as ClientMsg, e.t);
       }
@@ -316,47 +339,62 @@ function adminStats(now: number): SimToGw & { t: 'adminStatsRes' } {
 // ---- world publication (one blob per broadcast; gateways fan out) ----
 
 function buildMe(playerId: string, now: number): MeBlock {
-  const player = game.world.players[playerId];
-  const cityIds = player?.cityIds ?? [];
+  return game.meBlocksFor([playerId], now).get(playerId)!;
+}
+
+/** Publication timing breakdown (rolling windows, exposed via /stats). */
+const pubViewsMs: number[] = [];
+const pubMeMs: number[] = [];
+const pubSendMs: number[] = [];
+
+function buildWorldViews(now: number): Pub['world'] {
+  const w = game.world;
   return {
-    playerId,
-    name: player?.name ?? '???',
-    cities: cityIds
-      .map((id) => game.world.cities[id])
-      .filter((c) => c)
-      .map((c) => game.myCityView(c, now)),
-    capitalId: cityIds[0] ?? null,
-    newCity: player ? game.newCityInfo(player, now) : null,
-    cityRoads: player ? game.cityRoadViews(player) : [],
-    supplyRoutes: player ? game.supplyRouteViews(player) : [],
-    diplo: player
-      ? game.diploViews(player, now)
-      : { relations: [], incoming: [], outgoing: [], oathbreakerUntil: 0 },
-    reports: player ? [...player.reports].reverse() : [],
+    cities: Object.values(w.cities).map((c) => game.cityView(c)),
+    nodes: Object.values(w.nodes).map((n) => game.nodeView(n, now)),
+    // Owner-complete views — gateways mask private fields per viewer.
+    armies: Object.values(w.armies).map((a) => game.armyView(a, a.ownerId)),
+    caravans: Object.values(w.caravans).map((c) => game.caravanView(c, c.ownerId)),
+    roads: game.roadViews(),
+    playerCount: Object.keys(w.players).length,
   };
 }
 
-function buildPub(now: number): Pub {
-  const w = game.world;
-  const me: Record<string, MeBlock> = {};
-  const online = new Set<string>();
-  for (const s of liveSessions.values()) online.add(s.playerId);
-  for (const pid of online) me[pid] = buildMe(pid, now);
-  return {
-    t: 'pub',
-    now,
-    playerCount: Object.keys(w.players).length,
-    world: {
-      cities: Object.values(w.cities).map((c) => game.cityView(c)),
-      nodes: Object.values(w.nodes).map((n) => game.nodeView(n, now)),
-      // Owner-complete views — gateways mask private fields per viewer.
-      armies: Object.values(w.armies).map((a) => game.armyView(a, a.ownerId)),
-      caravans: Object.values(w.caravans).map((c) => game.caravanView(c, c.ownerId)),
-      roads: game.roadViews(),
-      playerCount: Object.keys(w.players).length,
-    },
-    me,
-  };
+/**
+ * One broadcast: build shared world views ONCE, private me-blocks in one
+ * grouped pass, then send each gateway ONLY its own sessions' private state
+ * (no gateway sees another gateway's players' books).
+ */
+function publish(now: number) {
+  const t0 = performance.now();
+  const world = buildWorldViews(now);
+  const t1 = performance.now();
+
+  const pidsByGw = new Map<number, Set<string>>();
+  for (const [sid, s] of liveSessions) {
+    const gwIdx = Number(sid.split(':')[0]);
+    (pidsByGw.get(gwIdx) ?? pidsByGw.set(gwIdx, new Set()).get(gwIdx)!).add(s.playerId);
+  }
+  const allPids = [...new Set([...pidsByGw.values()].flatMap((s) => [...s]))];
+  const meAll = game.meBlocksFor(allPids, now);
+  const t2 = performance.now();
+
+  const playerCount = Object.keys(game.world.players).length;
+  for (let i = 0; i < gateways.length; i++) {
+    const gw = gateways[i];
+    if (!gw?.connected) continue;
+    const me: Record<string, MeBlock> = {};
+    for (const pid of pidsByGw.get(i) ?? []) {
+      const block = meAll.get(pid);
+      if (block) me[pid] = block;
+    }
+    gw.send({ t: 'pub', now, playerCount, world, me } satisfies Pub);
+  }
+  const t3 = performance.now();
+  record(pubViewsMs, t1 - t0);
+  record(pubMeMs, t2 - t1);
+  record(pubSendMs, t3 - t2);
+  record(pubDurations, t3 - t0);
 }
 
 /** The actor's own moving entities, for the instant post-action push. */
@@ -404,8 +442,8 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
           gw.send({ t: 'loginRes', reqId: m.reqId, ok: false, needName: true } satisfies SimToGw);
           return;
         }
-        player = game.createPlayer(m.uid, m.email, m.name);
-        wal.append({
+        player = game.createPlayer(m.uid, m.email, m.name, now);
+        await wal.append({
           k: 'newp',
           q: ++game.world.walSeq,
           t: now,
@@ -463,8 +501,9 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
       if (!player) throw new Error('Unknown player.');
       player.stats.lastSeenAt = applyNow;
       applyAction(m.playerId, m.msg, applyNow, hint);
-      // The action succeeded — journal it so a crash can replay it.
-      wal.append({ k: 'act', q: ++game.world.walSeq, t: applyNow, p: m.playerId, m: m.msg });
+      // The action succeeded — journal it and WAIT for the disk before the
+      // client is told: an acknowledged action is a durable action.
+      await wal.append({ k: 'act', q: ++game.world.walSeq, t: applyNow, p: m.playerId, m: m.msg });
       gw.send({
         t: 'actRes',
         reqId: m.reqId,
@@ -553,11 +592,18 @@ http
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(
       JSON.stringify({
+        gameSpeed: GAME_SPEED,
+        rulesVersion: RULES_VERSION,
         sessions: liveSessions.size,
         tickP50: pct(tickDurations, 0.5),
         tickP95: p95(tickDurations),
         pubP50: pct(pubDurations, 0.5),
         pubP95: p95(pubDurations),
+        // Publication cost breakdown (p95 ms): world views vs private me
+        // blocks vs IPC sends — so "what dominates pub time" is a number.
+        pubViewsP95: p95(pubViewsMs),
+        pubMeP95: p95(pubMeMs),
+        pubSendP95: p95(pubSendMs),
         simRssMb: Math.round(process.memoryUsage.rss() / 1048576),
         gwRssMb: [...gwRss.values()],
         world: {
@@ -585,14 +631,7 @@ setInterval(() => {
   record(tickDurations, performance.now() - t0);
 }, TICK_MS);
 
-setInterval(() => {
-  const t0 = performance.now();
-  const pub = buildPub(Date.now());
-  for (const gw of gateways) {
-    if (gw?.connected) gw.send(pub);
-  }
-  record(pubDurations, performance.now() - t0);
-}, BROADCAST_MS);
+setInterval(() => publish(Date.now()), BROADCAST_MS);
 
 setInterval(() => saveWorld(game.world), SAVE_MS);
 

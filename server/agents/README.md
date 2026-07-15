@@ -1,5 +1,14 @@
 # WorldWar AI Agents — load testing & game research
 
+> **Research validity note:** all findings published before 2026-07-15 (goal
+> completion rates, wealth comparisons, Gini/war dynamics, arena leaderboards)
+> are **preliminary** — small samples, wall-clock cadence, and pre-ack RTT
+> measurement. Every run now stamps git commit, rules version, game speed and
+> cadence into MLflow + its results JSON; action results are exactly
+> correlated (acks, durable-before-acknowledge); agent cadence is expressed in
+> game-time; leaderboards report Elo and 95% CIs and label themselves
+> PRELIMINARY under 30 episodes. Pool only runs with matching metadata.
+
 ## 🧪 The Lab (web control room — start here)
 
 ```bash

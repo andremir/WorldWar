@@ -25,7 +25,7 @@ import type {
 } from '../../shared/types.ts';
 import type { GwToSim, MeBlock, Pub, SimToGw } from './protocol.ts';
 import { maskArmy, maskCaravan } from './views.ts';
-import { inView, padView, parseViewport, pathInView, type Viewport } from './spatial.ts';
+import { GeoIndex, inView, padView, parseViewport, pathInView, type Viewport } from './spatial.ts';
 import { verifyIdToken, type VerifiedUser } from './firebase.ts';
 
 const GW_ID = process.env.WW_GW_ID ?? '0';
@@ -76,6 +76,12 @@ const mirror = {
   caravans: new Map<string, CaravanView>(),
   roads: [] as RoadView[],
   me: new Map<string, MeBlock>(),
+  // Spatial + ownership indexes, rebuilt per publication so per-session
+  // filtering is a bucket query, not a full-world scan.
+  cityIdx: new GeoIndex(),
+  nodeIdx: new GeoIndex(),
+  citiesByOwner: new Map<string, string[]>(),
+  outpostsByOwner: new Map<string, string[]>(),
 };
 
 function applyPub(pub: Pub) {
@@ -86,7 +92,26 @@ function applyPub(pub: Pub) {
   mirror.armies = new Map(pub.world.armies.map((a) => [a.id, a]));
   mirror.caravans = new Map(pub.world.caravans.map((v) => [v.id, v]));
   mirror.roads = pub.world.roads;
+  // Per-gateway private state now only contains OUR sessions' players.
   mirror.me = new Map(Object.entries(pub.me));
+  mirror.cityIdx = new GeoIndex();
+  mirror.citiesByOwner = new Map();
+  for (const c of pub.world.cities) {
+    mirror.cityIdx.insert(c.id, c.lat, c.lng);
+    const arr = mirror.citiesByOwner.get(c.ownerId);
+    if (arr) arr.push(c.id);
+    else mirror.citiesByOwner.set(c.ownerId, [c.id]);
+  }
+  mirror.nodeIdx = new GeoIndex();
+  mirror.outpostsByOwner = new Map();
+  for (const n of pub.world.nodes) {
+    mirror.nodeIdx.insert(n.id, n.lat, n.lng);
+    if (n.outpost) {
+      const arr = mirror.outpostsByOwner.get(n.outpost.ownerId);
+      if (arr) arr.push(n.id);
+      else mirror.outpostsByOwner.set(n.outpost.ownerId, [n.id]);
+    }
+  }
   for (const s of sessions) {
     if (!s.playerId) continue;
     const me = mirror.me.get(s.playerId);
@@ -169,14 +194,38 @@ function buildState(session: Session, now: number): StateMsg {
   const pid = session.playerId!;
   const v = session.view ? padView(session.view) : null;
 
-  const cities: CityView[] = [];
-  for (const c of mirror.cities.values()) {
-    if (!v || c.ownerId === pid || inView(c.lat, c.lng, v)) cities.push(c);
-  }
-  const nodes: NodeView[] = [];
-  for (const n of mirror.nodes.values()) {
+  let cities: CityView[];
+  let nodes: NodeView[];
+  if (!v) {
+    cities = [...mirror.cities.values()];
+    nodes = [...mirror.nodes.values()];
+  } else {
+    // Bucket query (superset) → precise re-check; own assets always included.
+    cities = [];
+    const cityIds = mirror.cityIdx.query(v);
+    for (const id of cityIds) {
+      const c = mirror.cities.get(id);
+      if (c && inView(c.lat, c.lng, v)) cities.push(c);
+    }
+    for (const id of mirror.citiesByOwner.get(pid) ?? []) {
+      if (!cityIds.has(id)) {
+        const c = mirror.cities.get(id);
+        if (c) cities.push(c);
+      }
+    }
+    nodes = [];
+    const nodeIds = mirror.nodeIdx.query(v);
+    for (const id of nodeIds) {
+      const n = mirror.nodes.get(id);
+      if (n && inView(n.lat, n.lng, v)) nodes.push(n);
+    }
     // Owned outposts always (the sidebar lists them), even off-view.
-    if (!v || n.outpost?.ownerId === pid || inView(n.lat, n.lng, v)) nodes.push(n);
+    for (const id of mirror.outpostsByOwner.get(pid) ?? []) {
+      if (!nodeIds.has(id)) {
+        const n = mirror.nodes.get(id);
+        if (n) nodes.push(n);
+      }
+    }
   }
   const armies: ArmyView[] = [];
   for (const a of mirror.armies.values()) {
@@ -222,6 +271,10 @@ function buildState(session: Session, now: number): StateMsg {
 
 function pushState(session: Session, now = Date.now()) {
   if (!session.playerId) return;
+  // Backpressure: a client that can't drain its socket doesn't get more world
+  // pushed at it. Skipping BEFORE diffing keeps the delta cache consistent —
+  // the skipped changes ride along in the next push.
+  if (session.ws.bufferedAmount > 2_000_000) return;
   const full = buildState(session, now);
 
   if (!session.cache) {
@@ -356,7 +409,13 @@ async function handleMessage(session: Session, msg: ClientMsg) {
     playerId: session.playerId,
     msg,
   });
-  if (!res.ok) throw new Error(res.error ?? 'Something went wrong.');
+  // Correlated result when the client asked for one (the ack is only sent
+  // after the sim reports the action applied AND durably journaled).
+  if (msg.aid) send(session.ws, { type: 'ack', aid: msg.aid, ok: res.ok, ...(res.error ? { error: res.error } : {}) });
+  if (!res.ok) {
+    if (!msg.aid) throw new Error(res.error ?? 'Something went wrong.'); // legacy error path
+    return;
+  }
   // Fold the actor's fresh entities into the mirror and push immediately —
   // everyone else picks the change up on the next publication.
   if (res.own) {
@@ -371,7 +430,14 @@ async function handleMessage(session: Session, msg: ClientMsg) {
 // ---- WebSocket plumbing ----
 
 const httpServer = http.createServer();
-const wss = new WebSocketServer({ server: httpServer });
+// 64 KiB is far above any legitimate message (drawn road paths included) and
+// far below anything that could hurt us.
+const wss = new WebSocketServer({ server: httpServer, maxPayload: 64 * 1024 });
+
+/** Token bucket: 50 msgs/s sustained, bursts to 250 (a mass attack order is
+ * a legitimate burst; a flood is not). Overridable for tests/tools. */
+const RATE_PER_SEC = Number(process.env.RATE_PER_SEC ?? 50);
+const RATE_BURST = Number(process.env.RATE_BURST ?? 250);
 
 wss.on('connection', (ws) => {
   const session: Session = {
@@ -386,8 +452,24 @@ wss.on('connection', (ws) => {
     me: null,
   };
   sessions.add(session);
+  let tokens = RATE_BURST;
+  let lastRefill = Date.now();
+  let alive = true;
+  ws.on('pong', () => (alive = true));
+  const heartbeat = setInterval(() => {
+    if (!alive) return ws.terminate();
+    alive = false;
+    ws.ping();
+  }, 30_000);
 
   ws.on('message', (raw) => {
+    const now = Date.now();
+    tokens = Math.min(RATE_BURST, tokens + ((now - lastRefill) / 1000) * RATE_PER_SEC);
+    lastRefill = now;
+    if (tokens < 1) {
+      return send(ws, { type: 'error', message: 'Slow down — too many messages.' });
+    }
+    tokens -= 1;
     let msg: ClientMsg;
     try {
       msg = JSON.parse(raw.toString());
@@ -395,11 +477,14 @@ wss.on('connection', (ws) => {
       return send(ws, { type: 'error', message: 'Bad message.' });
     }
     handleMessage(session, msg).catch((err) => {
-      send(ws, { type: 'error', message: err instanceof Error ? err.message : 'Something went wrong.' });
+      const text = err instanceof Error ? err.message : 'Something went wrong.';
+      if (msg.aid) send(ws, { type: 'ack', aid: msg.aid, ok: false, error: text });
+      else send(ws, { type: 'error', message: text });
     });
   });
 
   const bye = () => {
+    clearInterval(heartbeat);
     if (sessions.delete(session) && session.playerId) tell({ t: 'sessionEnd', sid: session.sid });
   };
   ws.on('close', bye);

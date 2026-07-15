@@ -17,7 +17,7 @@ import { createInterface } from 'node:readline';
 import { WorldWarEnv } from './env.ts';
 import type { Memory } from './personas.ts';
 import { PERSONAS } from './personas.ts';
-import { encodeObs, goalPolicy, MACROS, mulberry, N_MACROS, personaPolicy, type Policy } from './policy.ts';
+import { encodeObs, goalPolicy, legalMask, MACROS, mulberry, N_MACROS, OBS_DIM, personaPolicy, type Policy } from './policy.ts';
 
 const arg = (name: string, def: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -51,7 +51,7 @@ async function reset() {
   learnerRng = mulberry(0x1ea51 + episode);
   learnerMem = {};
   lastObs = await env.reset();
-  out({ obs: encodeObs(lastObs[0]), n_actions: N_MACROS, seats: 1 + OPPONENTS.length });
+  out({ obs: encodeObs(lastObs[0]), mask: legalMask(lastObs[0], learnerMem), n_actions: N_MACROS, obs_dim: OBS_DIM, seats: 1 + OPPONENTS.length });
 }
 
 async function step(actionIdx: number) {
@@ -63,7 +63,7 @@ async function step(actionIdx: number) {
   const oppActions = await Promise.all(opponents.map((p, i) => p.decide(lastObs[i + 1])));
   const r = await env.step([learnerAction, ...oppActions]);
   lastObs = r.obs;
-  out({ obs: encodeObs(lastObs[0]), reward: r.rewards[0], done: r.done });
+  out({ obs: encodeObs(lastObs[0]), mask: legalMask(lastObs[0], learnerMem), reward: r.rewards[0], done: r.done });
 }
 
 const rl = createInterface({ input: process.stdin });

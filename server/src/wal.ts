@@ -32,18 +32,26 @@ export interface WalEntry {
 }
 
 export class Wal {
-  private queue: string[] = [];
+  private queue: { line: string; resolve: () => void; reject: (e: Error) => void }[] = [];
   private flushing = false;
+  /** fdatasync each batch (guards power loss, not just process death). */
+  private fsync = process.env.WAL_FSYNC !== '0';
 
   constructor(
     private file: string,
     private prevFile = file + '.prev',
   ) {}
 
-  /** Append an entry; flushed to disk asynchronously in order. */
-  append(entry: WalEntry) {
-    this.queue.push(JSON.stringify(entry) + '\n');
-    void this.flush();
+  /**
+   * Append an entry; the promise resolves only once the entry is ON DISK
+   * (group commit: all entries queued during one drain share a single
+   * write+fdatasync). Callers must await before acknowledging the action.
+   */
+  append(entry: WalEntry): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.queue.push({ line: JSON.stringify(entry) + '\n', resolve, reject });
+      void this.flush();
+    });
   }
 
   private async flush() {
@@ -51,11 +59,21 @@ export class Wal {
     this.flushing = true;
     try {
       while (this.queue.length) {
-        const batch = this.queue.splice(0).join('');
-        await fsp.appendFile(this.file, batch);
+        const batch = this.queue.splice(0);
+        try {
+          const fh = await fsp.open(this.file, 'a');
+          try {
+            await fh.write(batch.map((b) => b.line).join(''));
+            if (this.fsync) await fh.datasync();
+          } finally {
+            await fh.close();
+          }
+          for (const b of batch) b.resolve();
+        } catch (err) {
+          console.error('WAL append failed:', err);
+          for (const b of batch) b.reject(err instanceof Error ? err : new Error(String(err)));
+        }
       }
-    } catch (err) {
-      console.error('WAL append failed:', err);
     } finally {
       this.flushing = false;
     }

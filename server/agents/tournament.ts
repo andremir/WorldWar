@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { WorldWarEnv } from './env.ts';
 import { PERSONAS, type Memory, type PersonaName } from './personas.ts';
 import { Mlflow } from './mlflow.ts';
+import { metaParams, runMeta } from './meta.ts';
 
 const arg = (name: string, def: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -38,6 +39,7 @@ for (let ep = 0; ep < EPISODES; ep++) {
     steps: STEPS,
     gameSpeed: env.gameSpeed,
     epochMs: env.epochMs,
+    ...metaParams(runMeta({ gameSpeed: env.gameSpeed })),
   });
   const rngs = LINEUP.map((_, i) => mulberry(0x7007 + ep * 97 + i));
   const mems: Memory[] = LINEUP.map(() => ({}));

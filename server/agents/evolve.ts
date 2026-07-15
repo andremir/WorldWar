@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import type { ClientMsg } from '../../shared/types.ts';
 import { WorldWarEnv } from './env.ts';
 import { Mlflow } from './mlflow.ts';
+import { metaParams, runMeta } from './meta.ts';
 import { PERSONAS, type Memory } from './personas.ts';
 import { MACROS, N_MACROS, mulberry, type Policy } from './policy.ts';
 
@@ -31,11 +32,11 @@ export function genomePolicy(genome: Genome, seed: number, name = 'genome'): Pol
     name,
     decide(obs): ClientMsg | null {
       if (!obs.me.cities.length) return PERSONAS.farmer(obs, rng, mem);
-      // Try macros in preference order (weights + a little exploration noise);
-      // play the first one that is actually possible right now.
-      const order = MACROS.map((_, i) => i).sort(
-        (a, b) => genome[b] + rng() * 0.15 - (genome[a] + rng() * 0.15),
-      );
+      // Try macros in preference order (weights + exploration noise). The
+      // jitter is drawn ONCE per decision, then sorted — RNG inside a sort
+      // comparator makes the ordering inconsistent.
+      const keys = genome.map((w) => w + rng() * 0.15);
+      const order = MACROS.map((_, i) => i).sort((a, b) => keys[b] - keys[a]);
       for (const i of order) {
         if (MACROS[i].name === 'idle') continue;
         const action = MACROS[i].apply(obs, rng, mem);
@@ -68,11 +69,13 @@ async function main() {
   }));
 
   const mlflow = new Mlflow();
+  const META = runMeta();
   const runId = await mlflow.startRun('worldwar-evolve', `ga-pop${POP}`, {
     pop: POP,
     generations: GENS,
     steps: STEPS,
     nMacros: N_MACROS,
+    ...metaParams(META),
   });
 
   console.log(`evolve: pop=${POP}, ${GENS} generations, ${STEPS} steps/episode`);

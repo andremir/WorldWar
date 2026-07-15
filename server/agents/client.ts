@@ -7,10 +7,11 @@
  *   const obs = c.observe();                 // folded, current world view
  *   const res = await c.act({ type: 'upgrade', ... });  // { ok, rttMs, error? }
  *
- * RTT semantics: an accepted action triggers an immediate actor push, so
- * act() resolves on the FIRST server push (or error) after sending — a good
- * proxy for action-to-feedback latency. One action is in flight at a time per
- * client (extra acts queue), which mirrors how personas think anyway.
+ * RTT semantics: every action carries a client-generated `aid`, and the
+ * server answers each with exactly one correlated `ack` — sent only after the
+ * action is applied AND durably journaled. rttMs is therefore the true
+ * action-to-durable-result latency, immune to broadcast noise, and errors can
+ * never be attributed to the wrong action. Multiple actions may be in flight.
  */
 import WebSocket from 'ws';
 import type {
@@ -47,6 +48,7 @@ export interface ActResult {
 interface Pending {
   sentAt: number;
   resolve: (r: ActResult) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 export class AgentClient {
@@ -68,8 +70,8 @@ export class AgentClient {
     roads: [] as RoadView[],
     playerCount: 0,
   };
-  private pending: Pending | null = null;
-  private queue: { msg: ClientMsg; resolve: (r: ActResult) => void }[] = [];
+  private pending = new Map<string, Pending>();
+  private aidSeq = 0;
   private closed = false;
 
   private constructor(ws: WebSocket, uid: string, name: string) {
@@ -115,6 +117,16 @@ export class AgentClient {
   }
 
   private handle(msg: ServerMsg) {
+    if (msg.type === 'ack') {
+      const p = this.pending.get(msg.aid);
+      if (p) {
+        this.pending.delete(msg.aid);
+        clearTimeout(p.timer);
+        if (!msg.ok) this.stats.errors++;
+        p.resolve({ ok: msg.ok, rttMs: Date.now() - p.sentAt, ...(msg.error ? { error: msg.error } : {}) });
+      }
+      return;
+    }
     if (msg.type === 'state') {
       this.lastNow = msg.now;
       this.me = msg.me;
@@ -124,7 +136,6 @@ export class AgentClient {
       this.store.caravans = new Map(msg.world.caravans.map((v) => [v.id, v]));
       this.store.roads = msg.world.roads;
       this.store.playerCount = msg.world.playerCount;
-      this.settle({ ok: true });
     } else if (msg.type === 'delta') {
       this.lastNow = msg.now;
       this.me = msg.me;
@@ -138,50 +149,37 @@ export class AgentClient {
       for (const id of msg.remove.caravans ?? []) this.store.caravans.delete(id);
       if (msg.roads) this.store.roads = msg.roads;
       this.store.playerCount = msg.playerCount;
-      this.settle({ ok: true });
     } else if (msg.type === 'error') {
+      // Uncorrelated error (auth/view or legacy path) — count it, but never
+      // attribute it to a pending action; acks own that correlation.
       this.stats.errors++;
-      this.settle({ ok: false, error: msg.message });
     }
-  }
-
-  private settle(outcome: { ok: boolean; error?: string }) {
-    if (!this.pending) return;
-    const p = this.pending;
-    this.pending = null;
-    p.resolve({ ...outcome, rttMs: Date.now() - p.sentAt });
-    this.drain();
-  }
-
-  private drain() {
-    if (this.pending || !this.queue.length) return;
-    const next = this.queue.shift()!;
-    this.dispatch(next.msg, next.resolve);
-  }
-
-  private dispatch(msg: ClientMsg, resolve: (r: ActResult) => void) {
-    if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
-      return resolve({ ok: false, rttMs: 0, error: 'not connected' });
-    }
-    this.pending = { sentAt: Date.now(), resolve };
-    this.stats.actions++;
-    this.ws.send(JSON.stringify(msg));
-    // Safety valve: never hang an agent on a lost response.
-    setTimeout(() => {
-      if (this.pending?.resolve === resolve) this.settle({ ok: false, error: 'act timeout' });
-    }, 20_000);
   }
 
   private flushPending(reason: string) {
-    this.settle({ ok: false, error: reason });
-    for (const q of this.queue.splice(0)) q.resolve({ ok: false, rttMs: 0, error: reason });
+    for (const [aid, p] of this.pending) {
+      this.pending.delete(aid);
+      clearTimeout(p.timer);
+      p.resolve({ ok: false, rttMs: Date.now() - p.sentAt, error: reason });
+    }
   }
 
-  /** Send an action; resolves on the first push (or error) that follows. */
+  /** Send an action; resolves on its OWN correlated ack (durable-applied). */
   act(msg: ClientMsg): Promise<ActResult> {
     return new Promise((resolve) => {
-      if (this.pending) this.queue.push({ msg, resolve });
-      else this.dispatch(msg, resolve);
+      if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
+        return resolve({ ok: false, rttMs: 0, error: 'not connected' });
+      }
+      const aid = `a${++this.aidSeq}`;
+      const timer = setTimeout(() => {
+        if (this.pending.delete(aid)) {
+          this.stats.errors++;
+          resolve({ ok: false, rttMs: 20_000, error: 'act timeout' });
+        }
+      }, 20_000);
+      this.pending.set(aid, { sentAt: Date.now(), resolve, timer });
+      this.stats.actions++;
+      this.ws.send(JSON.stringify({ ...msg, aid }));
     });
   }
 

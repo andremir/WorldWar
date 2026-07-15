@@ -21,8 +21,9 @@ import numpy as np
 
 SERVER_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
-OBS_DIM = 24
-N_ACTIONS = 16
+# Dims come from the bridge at reset() — these are only initial defaults.
+OBS_DIM = 32
+N_ACTIONS = 22
 
 
 class WorldWarEnv(gym.Env):
@@ -54,12 +55,20 @@ class WorldWarEnv(gym.Env):
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         res = self._rpc({"cmd": "reset"})
-        return np.array(res["obs"], dtype=np.float32), {}
+        # Adopt the bridge's authoritative dims (keeps Python in sync with TS).
+        n, d = res.get("n_actions"), res.get("obs_dim")
+        if n and self.action_space.n != n:
+            self.action_space = gym.spaces.Discrete(n)
+        if d and self.observation_space.shape[0] != d:
+            self.observation_space = gym.spaces.Box(0.0, 1.0, shape=(d,), dtype=np.float32)
+        info = {"action_mask": np.array(res.get("mask", [True] * self.action_space.n), dtype=bool)}
+        return np.array(res["obs"], dtype=np.float32), info
 
     def step(self, action):
         res = self._rpc({"cmd": "step", "action": int(action)})
         obs = np.array(res["obs"], dtype=np.float32)
-        return obs, float(res["reward"]), bool(res["done"]), False, {}
+        info = {"action_mask": np.array(res.get("mask", [True] * self.action_space.n), dtype=bool)}
+        return obs, float(res["reward"]), bool(res["done"]), False, info
 
     def close(self):
         try:

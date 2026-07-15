@@ -432,8 +432,14 @@ export class Game {
   readonly nodeIndex = new GeoIndex();
   /** uid → playerId for O(1) sign-in. */
   private uidIndex = new Map<string, string>();
+  /** Rotating cursor for the per-tick supply-route dispatch budget. */
+  private routeCursor = 0;
 
-  constructor(public world: World) {
+  constructor(
+    public world: World,
+    /** Injected clock — replay and research harnesses substitute logical time. */
+    private clock: () => number = Date.now,
+  ) {
     for (const c of Object.values(world.cities)) this.cityIndex.insert(c.id, c.lat, c.lng);
     for (const n of Object.values(world.nodes)) this.nodeIndex.insert(n.id, n.lat, n.lng);
     for (const p of Object.values(world.players)) this.uidIndex.set(p.uid, p.id);
@@ -466,7 +472,7 @@ export class Game {
     return id ? this.world.players[id] : undefined;
   }
 
-  createPlayer(uid: string, email: string | null, name: string): Player {
+  createPlayer(uid: string, email: string | null, name: string, now = this.clock()): Player {
     const id = this.newId('p');
     const player: Player = {
       id,
@@ -475,13 +481,13 @@ export class Game {
       name,
       cityIds: [],
       reports: [],
-      createdAt: Date.now(),
+      createdAt: now,
       oathbreakerUntil: 0,
       stats: emptyStats(),
     };
     this.world.players[id] = player;
     this.uidIndex.set(uid, id);
-    this.report(id, `Welcome, ${name}! Click land on the map to found your capital.`, Date.now());
+    this.report(id, `Welcome, ${name}! Click land on the map to found your capital.`, now);
     return player;
   }
 
@@ -959,10 +965,11 @@ export class Game {
     escort: Record<UnitId, number> | undefined,
     routeId: string | undefined,
     now: number,
+    ownerRoads?: RoadForRouting[],
   ): Caravan {
     // Route through the shipper's whole road network (reuses connected roads).
     const { path, totalMs, crossesWater } = routeCaravan(
-      this.ownerRoadsForRouting(ownerId),
+      ownerRoads ?? this.ownerRoadsForRouting(ownerId),
       { lat: from.lat, lng: from.lng },
       { lat: to.lat, lng: to.lng },
     );
@@ -1036,7 +1043,7 @@ export class Game {
       kind: 'transfer',
       until: 0,
     };
-    this.report(player.id, `🔁 Supply route opened: ${from.name} → ${to.name} (${total} per trip).`, Date.now());
+    this.report(player.id, `🔁 Supply route opened: ${from.name} → ${to.name} (${total} per trip).`, this.clock());
   }
 
   cancelSupplyRoute(player: Player, routeId: string) {
@@ -1049,12 +1056,12 @@ export class Game {
       const rel = to ? this.relation(player.id, to.ownerId) : null;
       if (rel?.tribute?.routeId === route.id) rel.tribute = null;
       if (to) {
-        this.report(to.ownerId, `💸 ${player.name} has stopped paying tribute!`, Date.now());
-        this.report(player.id, `💸 You stopped paying tribute to ${this.world.players[to.ownerId]?.name ?? '???'}.`, Date.now());
+        this.report(to.ownerId, `💸 ${player.name} has stopped paying tribute!`, this.clock());
+        this.report(player.id, `💸 You stopped paying tribute to ${this.world.players[to.ownerId]?.name ?? '???'}.`, this.clock());
       }
       return;
     }
-    this.report(player.id, '🔁 Supply route closed.', Date.now());
+    this.report(player.id, '🔁 Supply route closed.', this.clock());
   }
 
   // ---- diplomacy ----
@@ -1183,10 +1190,27 @@ export class Game {
 
   /** Truce/tribute status + open proposals, for the owner's sidebar. */
   diploViews(player: Player, now: number): DiploView {
+    const mine = Object.values(this.world.diplo).filter((rel) => rel.key.split('|').includes(player.id));
+    const props = Object.values(this.world.proposals);
+    return this.diploViewFrom(
+      player,
+      now,
+      mine,
+      props.filter((p) => p.toId === player.id),
+      props.filter((p) => p.fromId === player.id),
+    );
+  }
+
+  private diploViewFrom(
+    player: Player,
+    now: number,
+    rels: PairRelation[],
+    incoming: DiploProposal[],
+    outgoing: DiploProposal[],
+  ): DiploView {
     const relations: DiploView['relations'] = [];
-    for (const rel of Object.values(this.world.diplo)) {
+    for (const rel of rels) {
       const [a, b] = rel.key.split('|');
-      if (a !== player.id && b !== player.id) continue;
       const otherId = a === player.id ? b : a;
       const other = this.world.players[otherId];
       if (!other) continue;
@@ -1213,11 +1237,10 @@ export class Game {
       durationHrs: p.durationHrs,
       expiresAt: p.expiresAt,
     });
-    const props = Object.values(this.world.proposals);
     return {
       relations,
-      incoming: props.filter((p) => p.toId === player.id).map(toView),
-      outgoing: props.filter((p) => p.fromId === player.id).map(toView),
+      incoming: incoming.map(toView),
+      outgoing: outgoing.map(toView),
       oathbreakerUntil: player.oathbreakerUntil > now ? player.oathbreakerUntil : 0,
     };
   }
@@ -1613,7 +1636,23 @@ export class Game {
     }
 
     // Standing supply routes: dispatch when idle and the source has the goods.
-    for (const route of Object.values(this.world.supplyRoutes)) {
+    // Owner road networks are computed once per tick (not once per route),
+    // and at most ROUTE_DISPATCH_BUDGET dispatch attempts run per tick
+    // (rotating cursor) so route processing can never stall the tick.
+    const ROUTE_DISPATCH_BUDGET = 50;
+    const tickRoadsCache = new Map<string, RoadForRouting[]>();
+    const roadsFor = (ownerId: string) => {
+      let r = tickRoadsCache.get(ownerId);
+      if (!r) {
+        r = this.ownerRoadsForRouting(ownerId);
+        tickRoadsCache.set(ownerId, r);
+      }
+      return r;
+    };
+    const allRoutes = Object.values(this.world.supplyRoutes);
+    let attempts = 0;
+    for (let k = 0; k < allRoutes.length && attempts < ROUTE_DISPATCH_BUDGET; k++) {
+      const route = allRoutes[(this.routeCursor + k) % allRoutes.length];
       if (route.inFlight && !this.world.caravans[route.inFlight]) route.inFlight = null;
       if (route.inFlight) continue;
       const from = this.world.cities[route.fromCityId];
@@ -1633,14 +1672,16 @@ export class Game {
       }
       this.applyProduction(from, now);
       if (!RES_IDS.every((r) => from.resources[r] >= route.cargo[r])) continue;
+      attempts++;
       try {
-        const caravan = this.dispatchTransfer(route.ownerId, from, to, route.cargo, undefined, route.id, now);
+        const caravan = this.dispatchTransfer(route.ownerId, from, to, route.cargo, undefined, route.id, now, roadsFor(route.ownerId));
         for (const r of RES_IDS) from.resources[r] -= route.cargo[r];
         route.inFlight = caravan.id;
       } catch {
         /* no route right now; try again next tick */
       }
     }
+    this.routeCursor = allRoutes.length ? (this.routeCursor + Math.min(ROUTE_DISPATCH_BUDGET, allRoutes.length)) % allRoutes.length : 0;
 
     for (const caravan of Object.values(this.world.caravans)) {
       if (caravan.arriveAt <= now) this.caravanArrived(caravan, now);
@@ -2053,7 +2094,7 @@ export class Game {
       lat: city.lat,
       lng: city.lng,
       size: city.buildings.townhall,
-      ...((owner?.oathbreakerUntil ?? 0) > Date.now() ? { oathbreaker: true } : {}),
+      ...((owner?.oathbreakerUntil ?? 0) > this.clock() ? { oathbreaker: true } : {}),
     };
   }
 
@@ -2222,9 +2263,12 @@ export class Game {
   }
 
   supplyRouteViews(player: Player): SupplyRouteView[] {
+    return this.supplyRouteViewsFrom(Object.values(this.world.supplyRoutes).filter((r) => r.ownerId === player.id));
+  }
+
+  private supplyRouteViewsFrom(routes: SupplyRoute[]): SupplyRouteView[] {
     const out: SupplyRouteView[] = [];
-    for (const r of Object.values(this.world.supplyRoutes)) {
-      if (r.ownerId !== player.id) continue;
+    for (const r of routes) {
       const a = this.world.cities[r.fromCityId];
       const b = this.world.cities[r.toCityId];
       if (!a || !b) continue;
@@ -2284,9 +2328,12 @@ export class Game {
 
   /** The player's city roads (incl. connectors), for the logistics management panel. */
   cityRoadViews(player: Player): CityRoadView[] {
+    return this.cityRoadViewsFrom(Object.values(this.world.cityRoads).filter((r) => r.ownerId === player.id));
+  }
+
+  private cityRoadViewsFrom(roads: CityRoad[]): CityRoadView[] {
     const out: CityRoadView[] = [];
-    for (const r of Object.values(this.world.cityRoads)) {
-      if (r.ownerId !== player.id) continue;
+    for (const r of roads) {
       const a = this.world.cities[r.aCityId];
       if (!a) continue;
       const b = r.bCityId ? this.world.cities[r.bCityId] : undefined;
@@ -2303,4 +2350,75 @@ export class Game {
     }
     return out;
   }
+
+  /**
+   * Private state ("me") for MANY players in O(world entities), not
+   * O(players x entities): supply routes, city roads, diplomacy pairs and
+   * proposals are each grouped in a single pass, then per-player blocks are
+   * assembled from the groups. This is the publication hot path.
+   */
+  meBlocksFor(playerIds: string[], now: number): Map<string, MeBlockShape> {
+    const wanted = new Set(playerIds);
+    const push = <T>(m: Map<string, T[]>, k: string, v: T) => {
+      const arr = m.get(k);
+      if (arr) arr.push(v);
+      else m.set(k, [v]);
+    };
+    const routesBy = new Map<string, SupplyRoute[]>();
+    for (const r of Object.values(this.world.supplyRoutes)) {
+      if (wanted.has(r.ownerId)) push(routesBy, r.ownerId, r);
+    }
+    const roadsBy = new Map<string, CityRoad[]>();
+    for (const r of Object.values(this.world.cityRoads)) {
+      if (wanted.has(r.ownerId)) push(roadsBy, r.ownerId, r);
+    }
+    const relsBy = new Map<string, PairRelation[]>();
+    for (const rel of Object.values(this.world.diplo)) {
+      const [a, b] = rel.key.split('|');
+      if (wanted.has(a)) push(relsBy, a, rel);
+      if (wanted.has(b)) push(relsBy, b, rel);
+    }
+    const inBy = new Map<string, DiploProposal[]>();
+    const outBy = new Map<string, DiploProposal[]>();
+    for (const p of Object.values(this.world.proposals)) {
+      if (wanted.has(p.toId)) push(inBy, p.toId, p);
+      if (wanted.has(p.fromId)) push(outBy, p.fromId, p);
+    }
+
+    const out = new Map<string, MeBlockShape>();
+    for (const pid of wanted) {
+      const player = this.world.players[pid];
+      const cityIds = player?.cityIds ?? [];
+      out.set(pid, {
+        playerId: pid,
+        name: player?.name ?? '???',
+        cities: cityIds
+          .map((id) => this.world.cities[id])
+          .filter((c) => c)
+          .map((c) => this.myCityView(c, now)),
+        capitalId: cityIds[0] ?? null,
+        newCity: player ? this.newCityInfo(player, now) : null,
+        cityRoads: this.cityRoadViewsFrom(roadsBy.get(pid) ?? []),
+        supplyRoutes: this.supplyRouteViewsFrom(routesBy.get(pid) ?? []),
+        diplo: player
+          ? this.diploViewFrom(player, now, relsBy.get(pid) ?? [], inBy.get(pid) ?? [], outBy.get(pid) ?? [])
+          : { relations: [], incoming: [], outgoing: [], oathbreakerUntil: 0 },
+        reports: player ? [...player.reports].reverse() : [],
+      });
+    }
+    return out;
+  }
+}
+
+/** Shape of a state push's `me` block (mirrors StateMsg['me']). */
+export interface MeBlockShape {
+  playerId: string;
+  name: string;
+  cities: MyCityView[];
+  capitalId: string | null;
+  newCity: NewCityInfo | null;
+  cityRoads: CityRoadView[];
+  supplyRoutes: SupplyRouteView[];
+  diplo: DiploView;
+  reports: Report[];
 }

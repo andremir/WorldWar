@@ -360,6 +360,9 @@ export interface AdminStatsMsg {
 
 export type ServerMsg =
   | { type: 'welcome'; playerId: string; name: string; email: string | null; isAdmin?: boolean }
+  // Correlated result for an action that carried an `aid`: exactly one ack per
+  // action, sent only after the action is APPLIED AND DURABLE (WAL-committed).
+  | { type: 'ack'; aid: string; ok: boolean; error?: string }
   | AdminStatsMsg
   // Firebase token verified, but this account has no empire yet — client should
   // prompt for a name and re-send `auth` with it.
@@ -368,7 +371,13 @@ export type ServerMsg =
   | StateMsg
   | DeltaMsg;
 
-export type ClientMsg =
+export type ClientMsg = ClientMsgBody & {
+  /** Optional action id: when present, the server answers with exactly one
+   * correlated `ack` after the action is applied and durably journaled. */
+  aid?: string;
+};
+
+type ClientMsgBody =
   // A Firebase ID token identifies the player. `name` is only used the first
   // time an account is seen, to christen its empire.
   | { type: 'auth'; idToken: string; name?: string }
