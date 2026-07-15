@@ -150,6 +150,27 @@ beats scripted farmer/warlord and cannot touch trader's compounding routes.
 Next levers: reward shaping toward trade routes, longer horizons, opponent
 randomization during training, or ε>0 at evaluation to break determinism.
 
+## Trajectory datasets (TRAJ_LOG)
+
+Set `TRAJ_LOG=<path.jsonl>` on any agent process (swarm, arena, evolve,
+bridge/DQN) and every study doubles as an offline dataset. Record kinds, one
+JSON object per line:
+
+- `meta` — process stamp (argv, sample rate, pid)
+- `decision` — a policy chose: `p` player, `pol` policy name, `o` 32-dim obs
+  vector, `a` action type, `am` full action message
+- `act` — the attempt hit the server: full payload, `ok`/`err` (rejections
+  included — they never reach the WAL), `rtt`, `gn` game-time
+- `step` — gym transition: obs vector, action, `r` reward, `d` done
+
+`TRAJ_SAMPLE=0.1` downsamples decision/step records for mega-swarms (act
+records are always kept). Combined with the WAL (deterministic world replay)
+and the research ledger (strategic events), this is full data capture:
+imitation learning from any persona, offline RL over recorded transitions,
+and post-hoc "why did the betrayal cascade start" analysis all read from
+these files. Volume guide: ~1 GB/hour at 2,000 agents unsampled — gzip old
+runs.
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?

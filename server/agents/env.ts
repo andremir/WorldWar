@@ -22,6 +22,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ClientMsg } from '../../shared/types.ts';
 import { AgentClient, type Observation } from './client.ts';
+import { encodeObs } from './policy.ts';
+import { r3, trajEnabled, trajRecord } from './trajlog.ts';
 
 const SERVER_ENTRY = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'index.ts');
 
@@ -204,7 +206,26 @@ export class WorldWarEnv {
       (s, i) => s - (this.lastScores[i] ?? 0) + (obs[i].me.cities.length > 0 ? this.weights.survival : 0),
     );
     this.lastScores = scores;
-    return { obs, rewards, done: this.steps >= this.maxSteps };
+    const done = this.steps >= this.maxSteps;
+    if (trajEnabled()) {
+      for (let i = 0; i < obs.length; i++) {
+        trajRecord(
+          {
+            k: 'step',
+            t: Date.now(),
+            i,
+            p: obs[i].playerId,
+            n: this.steps,
+            o: r3(encodeObs(obs[i])),
+            a: actions[i] ? actions[i]!.type : null,
+            r: Math.round(rewards[i] * 1000) / 1000,
+            d: done,
+          },
+          true,
+        );
+      }
+    }
+    return { obs, rewards, done };
   }
 
   /** Final absolute scores (not deltas) — for leaderboards. */

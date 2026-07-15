@@ -19,6 +19,8 @@ import { DEFAULT_MIX, PERSONAS, personaFor, type Memory } from './personas.ts';
 import { assignGoal, goalDecide, goalDone, goalLabel, nextGoal, pacifistDone, REGIONS_NAMED, type GoalState } from './goals.ts';
 import { Mlflow } from './mlflow.ts';
 import { metaParams, runMeta } from './meta.ts';
+import { encodeObs } from './policy.ts';
+import { r3, trajEnabled, trajRecord } from './trajlog.ts';
 
 const arg = (name: string, def: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -67,7 +69,8 @@ let wealthGated = 0; // founding rejected by the treasury gate
 const agents: AgentHandle[] = [];
 
 async function spawnAgent(i: number) {
-  const persona = PERSONAS[personaFor(i, DEFAULT_MIX)];
+  const personaName = personaFor(i, DEFAULT_MIX);
+  const persona = PERSONAS[personaName];
   const rng = mulberry(0xabc0 + i);
   const mem: Memory = {};
   const goalDriven = MODE === 'goals' || (MODE === 'mixed' && i % 2 === 0);
@@ -116,6 +119,20 @@ async function spawnAgent(i: number) {
         action = goalDecide(obs, rng, mem, handle.gs);
       } else {
         action = persona(obs, rng, mem);
+      }
+      if (trajEnabled()) {
+        trajRecord(
+          {
+            k: 'decision',
+            t: Date.now(),
+            p: obs.playerId,
+            pol: handle.gs ? `goals:${handle.gs.goal.kind}` : `persona:${personaName}`,
+            o: r3(encodeObs(obs)),
+            a: action ? action.type : null,
+            ...(action ? { am: action } : {}),
+          },
+          true,
+        );
       }
       if (!action) continue;
       const res = await client.act(action);

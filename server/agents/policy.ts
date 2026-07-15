@@ -13,6 +13,7 @@ import type { ClientMsg } from '../../shared/types.ts';
 import type { Observation } from './client.ts';
 import { PERSONAS, type Memory, type PersonaName, type Rng } from './personas.ts';
 import { assignGoal, goalDecide, goalDone, nextGoal, pacifistDone, type GoalState } from './goals.ts';
+import { r3, trajEnabled, trajRecord } from './trajlog.ts';
 
 export interface Policy {
   name: string;
@@ -416,17 +417,41 @@ export function legalMask(obs: Observation, mem: Memory): boolean[] {
 
 // ---- adapters: everything becomes a Policy ----
 
+/** Wrap a Policy so each decision logs (obs vector, action) when TRAJ_LOG is on. */
+function withTrajectory(policy: Policy): Policy {
+  if (!trajEnabled()) return policy;
+  return {
+    name: policy.name,
+    async decide(obs) {
+      const msg = await policy.decide(obs);
+      trajRecord(
+        {
+          k: 'decision',
+          t: Date.now(),
+          p: obs.playerId,
+          pol: policy.name,
+          o: r3(encodeObs(obs)),
+          a: msg ? msg.type : null,
+          ...(msg ? { am: msg } : {}),
+        },
+        true,
+      );
+      return msg;
+    },
+  };
+}
+
 export function personaPolicy(name: PersonaName, seed: number): Policy {
   const rng = mulberry(seed);
   const mem: Memory = {};
-  return { name: `persona:${name}`, decide: (obs) => PERSONAS[name](obs, rng, mem) };
+  return withTrajectory({ name: `persona:${name}`, decide: (obs) => PERSONAS[name](obs, rng, mem) });
 }
 
 export function goalPolicy(seed: number): Policy {
   const rng = mulberry(seed);
   const mem: Memory = {};
   let gs: GoalState = { goal: assignGoal(rng), assignedAt: Date.now(), completedAt: null, opportunist: rng() < 0.5 };
-  return {
+  return withTrajectory({
     name: 'goals:ladder',
     decide(obs) {
       if (goalDone(obs, gs) || pacifistDone(obs, gs, mem)) {
@@ -434,7 +459,7 @@ export function goalPolicy(seed: number): Policy {
       }
       return goalDecide(obs, rng, mem, gs);
     },
-  };
+  });
 }
 
 /** A policy from any "pick a macro index" brain (RL nets, genomes, random). */
@@ -445,7 +470,7 @@ export function macroPolicy(
 ): Policy {
   const rng = mulberry(seed);
   const mem: Memory = {};
-  return {
+  return withTrajectory({
     name,
     decide(obs) {
       if (!obs.me.cities.length) {
@@ -455,7 +480,7 @@ export function macroPolicy(
       const idx = Math.max(0, Math.min(N_MACROS - 1, Math.floor(choose(encodeObs(obs), obs))));
       return MACROS[idx].apply(obs, rng, mem);
     },
-  };
+  });
 }
 
 export const randomPolicy = (seed: number): Policy => {

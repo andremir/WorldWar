@@ -14,6 +14,7 @@
  * never be attributed to the wrong action. Multiple actions may be in flight.
  */
 import WebSocket from 'ws';
+import { trajEnabled, trajRecord } from './trajlog.ts';
 import type {
   ArmyView,
   CaravanView,
@@ -166,6 +167,26 @@ export class AgentClient {
 
   /** Send an action; resolves on its OWN correlated ack (durable-applied). */
   act(msg: ClientMsg): Promise<ActResult> {
+    const p = this.actInner(msg);
+    if (trajEnabled()) {
+      void p.then((r) =>
+        trajRecord({
+          k: 'act',
+          t: Date.now(),
+          u: this.uid,
+          p: this.playerId,
+          a: msg,
+          ok: r.ok,
+          ...(r.error ? { err: r.error } : {}),
+          rtt: r.rttMs,
+          gn: this.lastNow,
+        }),
+      );
+    }
+    return p;
+  }
+
+  private actInner(msg: ClientMsg): Promise<ActResult> {
     return new Promise((resolve) => {
       if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
         return resolve({ ok: false, rttMs: 0, error: 'not connected' });
