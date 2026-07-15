@@ -138,6 +138,18 @@ to loot. Open balance question: test longer horizons (raiding *rich* empires)
 before concluding war is structurally dominated; at this horizon the arena
 says build economy, not soldiers.
 
+**DQN 300-episode championship (6-way, 30 episodes × 40 steps, 2026-07-15):**
+after 12× more training (300 eps, idle rate 9.3%, eval +24% vs random), the
+DQN places **mid-table**: trader 1452 (26 wins) > goal-ladder 1167 (4 wins) >
+turtle 1023 > **dqn:trained 947** > farmer 898 > warlord 511 — turtle vs DQN
+statistically inseparable. Caveat that matters: the DQN scored 130.8 ±0.1 —
+*the same score every episode*. The greedy policy plays one memorized build
+order regardless of opponents (deterministic net, near-identical opening
+observations). It learned a solid economic opening but zero adaptation; it
+beats scripted farmer/warlord and cannot touch trader's compounding routes.
+Next levers: reward shaping toward trade routes, longer horizons, opponent
+randomization during training, or ε>0 at evaluation to break determinism.
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?
