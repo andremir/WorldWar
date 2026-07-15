@@ -167,12 +167,38 @@ function worldStats() {
     for (let i = 0; i < n; i++) cum += (i + 1) * xs[i];
     gini = (2 * cum) / (n * sum) - (n + 1) / n;
   }
+  // Market price indices: median last-trade price + mean bid/ask spread per
+  // resource across every city whose book shows a signal. A drying market
+  // (few books, wide spreads) is itself research data.
+  const mkt: Record<string, number> = {};
+  for (const res of ['food', 'wood', 'stone'] as const) {
+    const lasts: number[] = [];
+    const spreads: number[] = [];
+    let books = 0;
+    for (const c of obs.world.cities) {
+      const q = c.market?.[res];
+      if (!q) continue;
+      books++;
+      if (q.last != null) lasts.push(q.last);
+      if (q.bid != null && q.ask != null) spreads.push(q.ask - q.bid);
+    }
+    if (lasts.length) {
+      lasts.sort((a, b) => a - b);
+      mkt[`mkt_${res}_price`] = lasts[Math.floor(lasts.length / 2)];
+      mkt[`mkt_${res}_cities`] = lasts.length;
+    }
+    if (spreads.length) {
+      mkt[`mkt_${res}_spread`] = Math.round((spreads.reduce((s, x) => s + x, 0) / spreads.length) * 100) / 100;
+    }
+    if (books) mkt[`mkt_${res}_books`] = books;
+  }
   return {
     cities_total: obs.world.cities.length,
     empires: n,
     gini: Math.round(gini * 1000) / 1000,
     armies: obs.world.armies.length,
     caravans: obs.world.caravans.length,
+    ...mkt,
   };
 }
 
