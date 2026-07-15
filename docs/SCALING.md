@@ -142,6 +142,7 @@ and world staleness p95 ≤ 10 s.
 | Two-machine, generator sharded 3 processes | PASS | FAIL (rtt p95 6.3 s) |
 | Two-machine, **12 gateways** instead of 8 | PASS (rtt p95 465 ms) | FAIL (rtt p95 ~4 s) |
 | Two-machine, generator sharded 2 processes, fresh world | PASS | **PASS at 1500** (rtt p95 1.7 s), FAIL at 2000 (rtt p95 8.3 s) |
+| **+ once-per-pub entity hashing (328dc18), ethernet, 3 shards** | PASS (rtt p95 245 ms) | **PASS at 1950** (rtt p95 770 ms), marginal FAIL at 2400 (rtt p95 2.1 s vs 2 s gate) |
 
 Findings:
 - **The ceiling is real and server-side**: ~1,000–1,500 concurrent *actively
@@ -159,6 +160,17 @@ Findings:
   previous one instead of re-indexing the world), or ship the sim's own
   GeoIndex once per pub. Path past one box (unchanged): gateways are stateless
   WS terminators — spread them across machines in front of the one sim.
+- **Update (328dc18):** per-session re-hashing was the dominant gateway cost —
+  entities are now fingerprinted once per pub and sessions diff integers.
+  Result: latency at every load level dropped ~7× (1,500 agents: 1.7 s →
+  245 ms p95) and the knee moved to **~2,000–2,400** (1,950 passes at 770 ms;
+  2,400 fails marginally at 2.1 s vs the 2 s gate) with the sim still at
+  tick p95 36 ms / pub 96 ms at 2,400 sessions and 4,300 cities. Next lever:
+  the per-session army/caravan scans and mask allocations in buildState
+  (O(world) per session), then cross-machine gateways. Measurement notes:
+  home Wi-Fi adds an 8× jitter tail in the evening (22.7 ms avg, 100 ms
+  spikes vs 2.2 ms on ethernet) — LAN load tests need a wired path, and one
+  swarm process saturates near 1,500 clients, so shard the generator.
 
 Caveat: agents at 1000× think every ~4–7 s real; 1,000 such agents ≈ many more
 *human* players at 1× (humans act far less often), so "1,000 agents" is a
