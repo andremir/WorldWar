@@ -8,3 +8,4 @@ server/agents/mlflow.db
 server/agents/mlruns/
 server/agents/mlartifacts/
 mlartifacts/
+__pycache__/
