@@ -73,6 +73,31 @@ science every 30 s: total cities, empire count, **Gini coefficient** (inequality
 oligopoly), armies in flight (war intensity), plus land-scarcity (`land_fails`)
 and treasury-gate (`wealth_gated`) rejection counters.
 
+## The Arena (cross-paradigm league)
+
+Every AI implements one `Policy` interface (`policy.ts`): observe → one move.
+Learners additionally get a **16-macro discrete action menu** and a **24-float
+observation vector** (`MACROS` / `encodeObs`) — deterministic given a seed.
+
+- `arena.ts` — mixed tournaments, seat-rotated, leaderboard + MLflow (`worldwar-arena`):
+  ```bash
+  npx tsx agents/arena.ts --episodes 6 --steps 40 \
+    --genome agents/results/best-genome.json --brain agents/results/dqn.json
+  ```
+- `evolve.ts` — genetic algorithm over macro-preference genomes (co-evolution:
+  genomes fight each other; top half breeds, champion preserved). Champion →
+  `results/best-genome.json` (+ human-readable labeled variant). MLflow `worldwar-evolve`.
+- `bridge.ts` + `py/worldwar_env.py` + `py/train_dqn.py` — the RL pipeline:
+  a Gymnasium env over a stdio bridge, PyTorch DQN training with MLflow curves
+  (`worldwar-dqn`), weights exported as JSON the arena can field.
+
+First championship (6-way, 6 episodes): **evolved genome 249.9 avg (5 wins)** >
+goal-ladder 195.6 > DQN-25ep 163.8 > farmer 81.7 = random 81.7 > warlord 62.1.
+The evolved champion is an *armed pacifist expansionist* — max militia/claims/
+settling/truce-offering, minimal raiding: deterrence, discovered not designed.
+(The DQN beats every hand-written persona after only 25 episodes of training;
+it needs 10–100× more to challenge the top.)
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?
