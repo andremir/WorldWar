@@ -104,7 +104,8 @@ and treasury-gate (`wealth_gated`) rejection counters.
 ## The Arena (cross-paradigm league)
 
 Every AI implements one `Policy` interface (`policy.ts`): observe → one move.
-Learners additionally get a **16-macro discrete action menu** and a **24-float
+Learners additionally get a **22-macro discrete action menu** (economy, war,
+diplomacy, naval, logistics, conquest), **legal-action masks**, and a **32-float
 observation vector** (`MACROS` / `encodeObs`) — deterministic given a seed.
 
 - `arena.ts` — mixed tournaments, seat-rotated, leaderboard + MLflow (`worldwar-arena`):
@@ -119,12 +120,13 @@ observation vector** (`MACROS` / `encodeObs`) — deterministic given a seed.
   a Gymnasium env over a stdio bridge, PyTorch DQN training with MLflow curves
   (`worldwar-dqn`), weights exported as JSON the arena can field.
 
-First championship (6-way, 6 episodes): **evolved genome 249.9 avg (5 wins)** >
-goal-ladder 195.6 > DQN-25ep 163.8 > farmer 81.7 = random 81.7 > warlord 62.1.
-The evolved champion is an *armed pacifist expansionist* — max militia/claims/
-settling/truce-offering, minimal raiding: deterrence, discovered not designed.
-(The DQN beats every hand-written persona after only 25 episodes of training;
-it needs 10–100× more to challenge the top.)
+First championship (6-way, 6 episodes — PRELIMINARY, n=6): evolved genome
+249.9 avg (5 wins) > goal-ladder 195.6 > DQN-25ep 163.8 > farmer 81.7 =
+random 81.7 > warlord 62.1. The evolved champion is an *armed pacifist
+expansionist* — max militia/claims/settling/truce-offering, minimal raiding:
+deterrence, discovered not designed. (Correction from review: the lineup did
+not include trader or turtle, so "DQN beat the personas" means it beat FARMER
+and WARLORD only, after 25 episodes; it needs 10–100× more training.)
 
 ## Research ideas this unlocks
 
