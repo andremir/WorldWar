@@ -125,8 +125,13 @@ async function findRun(exp) {
   const byName = await mlflow(`experiments/get-by-name?experiment_name=${encodeURIComponent(m.mlflowExperiment)}`);
   const expId = byName.experiment && byName.experiment.experiment_id;
   if (!expId) return null;
-  const runs = await mlflow('runs/search', 'POST', { experiment_ids:[expId], max_results: 8, order_by:['attributes.start_time DESC'] });
-  const cand = (runs.runs ?? []).find(r => exp.startedAt && r.info.start_time >= exp.startedAt - 90_000);
+  const runs = await mlflow('runs/search', 'POST', { experiment_ids:[expId], max_results: 30, order_by:['attributes.start_time DESC'] });
+  // The experiment's OWN run: started within its lifetime window (not merely
+  // "any newer run", which would map every old experiment to the latest run).
+  const cands = (runs.runs ?? []).filter(r =>
+    exp.startedAt && r.info.start_time >= exp.startedAt - 90_000 &&
+    (!exp.endedAt || r.info.start_time <= exp.endedAt));
+  const cand = cands[cands.length - 1]; // oldest candidate = closest to launch
   if (cand) runOfExp[exp.id] = cand;
   return cand ?? null;
 }
