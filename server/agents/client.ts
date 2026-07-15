@@ -203,6 +203,8 @@ export class AgentClient {
         cityRoads: [],
         supplyRoutes: [],
         diplo: { relations: [], incoming: [], outgoing: [], oathbreakerUntil: 0 },
+        alliance: null,
+        chat: [],
         reports: [],
       },
       world: {

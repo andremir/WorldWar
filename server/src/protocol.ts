@@ -11,7 +11,7 @@
  * they attach to actions. Gateways verify Firebase ID tokens before ever
  * mapping a socket to a playerId.
  */
-import type { AdminStatsMsg, ClientMsg, StateMsg } from '../../shared/types.ts';
+import type { AdminStatsMsg, ClientMsg, LeaderboardMsg, StateMsg } from '../../shared/types.ts';
 
 /** The per-player block of a state push ("me"). */
 export type MeBlock = StateMsg['me'];
@@ -40,7 +40,10 @@ export type GwToSim =
   | { t: 'login'; reqId: number; sid: string; uid: string; email: string | null; name: string | null }
   // The socket closed or switched identity — bank session stats.
   | { t: 'sessionEnd'; sid: string }
+  // Exposure logging for the research ledger (what could this player see).
+  | { t: 'viewLog'; sid: string; playerId: string; view: { minLat: number; minLng: number; maxLat: number; maxLng: number } | null }
   | { t: 'act'; reqId: number; sid: string; playerId: string; msg: ClientMsg }
+  | { t: 'leaderboard'; reqId: number; playerId: string }
   | { t: 'adminStats'; reqId: number; email: string | null };
 
 export type SimToGw =
@@ -69,4 +72,5 @@ export type SimToGw =
       /** Full road list, present only when the action changed roads. */
       roads?: StateMsg['world']['roads'];
     }
-  | { t: 'adminStatsRes'; reqId: number; ok: boolean; error?: string; data?: AdminStatsMsg };
+  | { t: 'adminStatsRes'; reqId: number; ok: boolean; error?: string; data?: AdminStatsMsg }
+  | ({ t: 'leaderboardRes'; reqId: number } & Omit<LeaderboardMsg, 'type'>);

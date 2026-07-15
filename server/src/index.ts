@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { ClientMsg } from '../../shared/types.ts';
 import { BROADCAST_MS, GAME_SPEED, RULES_VERSION, SAVE_MS, TICK_MS } from './defs.ts';
-import { attackRouteQuery, emptyStats, emptyWorld, Game, type RouteHint, type World } from './game.ts';
+import { attackRouteQuery, emptyStats, emptyWorld, Game, type ResearchEvent, type RouteHint, type World } from './game.ts';
 import { PathPool } from './pathpool.ts';
 import type { GwToSim, MeBlock, Pub, SimToGw } from './protocol.ts';
 import { Wal } from './wal.ts';
@@ -95,6 +95,8 @@ function migrateWorld(world: World, file: string): World {
       world.walSeq ??= 0;
       world.diplo ??= {};
       world.proposals ??= {};
+      world.alliances ??= {};
+      world.chat ??= [];
       // Pre-diplomacy supply routes are plain transfers.
       for (const r of Object.values(world.supplyRoutes)) {
         (r as { kind?: string }).kind ??= 'transfer';
@@ -146,6 +148,7 @@ function migrateWorld(world: World, file: string): World {
         // Pre-admin-panel saves lack usage stats.
         (p as { stats?: unknown }).stats ??= emptyStats();
         (p as { oathbreakerUntil?: number }).oathbreakerUntil ??= 0;
+        (p as { allianceId?: string | null }).allianceId ??= null;
       }
   console.log(
     `Loaded world (${file}): ${Object.keys(world.players).length} players, ${Object.keys(world.cities).length} cities`,
@@ -192,6 +195,33 @@ function saveWorldSync(world: World) {
 const game = new Game(loadWorld());
 const pathPool = new PathPool(PATH_WORKERS);
 
+// ---- research ledger (RESEARCH=1): append-only event JSONL, separate from
+// the recovery WAL. Records interactions + exposure for network analysis.
+const RESEARCH = process.env.RESEARCH === '1';
+const RESEARCH_LOG = process.env.RESEARCH_LOG ?? join(DATA_DIR, 'research.jsonl');
+let ledgerQueue: string[] = [];
+let ledgerFlushing = false;
+function ledger(e: Record<string, unknown>) {
+  if (!RESEARCH) return;
+  ledgerQueue.push(JSON.stringify(e) + '\n');
+  if (ledgerFlushing) return;
+  ledgerFlushing = true;
+  setTimeout(async () => {
+    const batch = ledgerQueue.join('');
+    ledgerQueue = [];
+    ledgerFlushing = false;
+    try {
+      await (await import('node:fs/promises')).appendFile(RESEARCH_LOG, batch);
+    } catch (err) {
+      console.error('research ledger write failed:', err);
+    }
+  }, 500);
+}
+if (RESEARCH) {
+  game.onEvent = (e: ResearchEvent) => ledger(e as unknown as Record<string, unknown>);
+  console.log(`research ledger → ${RESEARCH_LOG}`);
+}
+
 /**
  * Apply a validated client action to the game. Shared by the live message
  * handler and WAL replay, so recovery re-runs exactly the same code path.
@@ -229,6 +259,14 @@ function applyAction(playerId: string, msg: ClientMsg, now: number, routeHint?: 
     game.diploPropose(player, String(msg.toPlayerId), msg.kind, msg.cargo, msg.durationHrs, now);
   } else if (msg.type === 'diploRespond') {
     game.diploRespond(player, String(msg.proposalId), !!msg.accept, now);
+  } else if (msg.type === 'chat') {
+    game.postChat(player, msg.text, msg.scope, now);
+  } else if (msg.type === 'allianceCreate') {
+    game.createAlliance(player, msg.name, msg.tag, now);
+  } else if (msg.type === 'allianceJoin') {
+    game.joinAlliance(player, String(msg.allianceId), now);
+  } else if (msg.type === 'allianceLeave') {
+    game.leaveAlliance(player, now);
   } else if (msg.type === 'attack') {
     game.attack(
       player,
@@ -434,6 +472,11 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
     bankSession(m.sid, now);
     return;
   }
+  if (m.t === 'viewLog') {
+    // Exposure record: what this player could SEE from now on (research).
+    ledger({ t: now, kind: 'exposure', a: m.playerId, d: m.view });
+    return;
+  }
   if (m.t === 'login') {
     try {
       let player = game.findByUid(m.uid);
@@ -481,6 +524,10 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
       return;
     }
     gw.send({ ...adminStats(now), reqId: m.reqId } satisfies SimToGw);
+    return;
+  }
+  if (m.t === 'leaderboard') {
+    gw.send({ t: 'leaderboardRes', reqId: m.reqId, ...game.leaderboard(m.playerId, now) } satisfies SimToGw);
     return;
   }
   if (m.t === 'act') {
@@ -618,7 +665,7 @@ http
       }),
     );
   })
-  .listen(STATS_PORT, '127.0.0.1');
+  .listen(STATS_PORT, process.env.STATS_BIND ?? '127.0.0.1'); // 0.0.0.0 for LAN load tests
 
 const record = (arr: number[], v: number) => {
   arr.push(v);

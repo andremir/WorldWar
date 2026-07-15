@@ -3,7 +3,7 @@
 //   PORT=3999 GAME_SPEED=100000 ALLOW_TEST_AUTH=1 ADMIN_EMAILS=admin@test.com WORLD_FILE=data/test-world.json WAL_FILE=data/test-wal.log npx tsx src/index.ts
 import WebSocket from 'ws';
 
-const URL = 'ws://localhost:3999';
+const URL = process.env.WW_URL ?? 'ws://localhost:3999';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Fold full snapshots + deltas into client.state (mirrors the real client).
@@ -488,6 +488,39 @@ check(
   'newCity is not affordable while the treasury gate is closed',
 );
 
+// ---- Social layer: chat, alliances, leaderboard ----
+send(bob, { type: 'chat', text: 'The Mediterranean is MINE', scope: 'global' });
+await waitFor(alice2, (s) => (s.me.chat ?? []).some((m) => m.text.includes('Mediterranean')), 'chat reaches other players');
+check(true, 'global chat delivered');
+
+send(bob, { type: 'allianceCreate', name: 'North Union', tag: 'NOR' });
+await waitFor(bob, (s) => s.me.alliance?.tag === 'NOR', 'bob founded alliance');
+check(true, 'alliance created');
+
+// Leaderboard: request/response (raw listener — not a state push).
+const board = await new Promise((resolve, reject) => {
+  const onMsg = (raw) => {
+    const m = JSON.parse(raw.toString());
+    if (m.type === 'leaderboard') { alice2.ws.off('message', onMsg); resolve(m); }
+  };
+  alice2.ws.on('message', onMsg);
+  send(alice2, { type: 'leaderboard' });
+  setTimeout(() => reject(new Error('leaderboard timeout')), 5000);
+});
+check(board.rows.length >= 3 && board.rows[0].rank === 1, `leaderboard returned ${board.rows.length} ranked empires`);
+check(board.you && board.you.score > 0, 'requester sees own rank');
+check(board.alliances.some((a) => a.tag === 'NOR'), 'alliances listed for joining');
+
+const nor = board.alliances.find((a) => a.tag === 'NOR');
+send(alice2, { type: 'allianceJoin', allianceId: nor.id });
+await waitFor(alice2, (s) => s.me.alliance?.tag === 'NOR', 'alice joined alliance');
+check(true, 'alliance join works');
+send(alice2, { type: 'chat', text: 'secret ally plans', scope: 'alliance' });
+await waitFor(bob, (s) => (s.me.chat ?? []).some((m) => m.scope === 'alliance' && m.text.includes('secret')), 'ally chat reaches bob');
+check(true, 'alliance-scoped chat works');
+await waitFor(bob, (s) => s.world.cities.some((c) => c.tag === 'NOR'), 'alliance tag visible on cities');
+check(true, 'alliance tags render on the shared world');
+
 // ---- Diplomacy: truce, betrayal (oathbreaker), tribute demand ----
 const alicePid = alice2.welcome.playerId;
 const bobPid = bob.welcome.playerId;
@@ -509,6 +542,8 @@ await waitFor(alice2, (s) => s.me.cities.find((c) => c.id === aliceMadrid.id).un
 send(alice2, { type: 'attack', cityId: aliceMadrid.id, targetType: 'city', targetId: capId(bob), units: { militia: 1 }, intent: 'raid' });
 await waitFor(alice2, (s) => s.me.diplo.oathbreakerUntil > 0, 'alice marked oathbreaker', 5000);
 check(true, 'attacking under a truce marks the attacker an oathbreaker');
+await waitFor(alice2, (s) => s.me.alliance === null, 'ally betrayal expels from alliance', 5000);
+check(true, 'attacking an ALLY also expels you from the alliance');
 await waitFor(bob, (s) => s.me.reports.some((r) => r.text.includes('BROKE THE TRUCE')), 'bob told of betrayal');
 check(alice2.state.me.diplo.relations.every((r) => r.playerId !== bobPid || r.truceUntil === 0), 'the truce is shattered');
 
@@ -570,7 +605,7 @@ check(aliceRow2.online === false, 'disconnect marks the player offline');
 check(aliceRow2.totalOnlineMs > 0 && aliceRow2.sessions.length >= 1, 'session duration banked on disconnect');
 
 // ---- server stats endpoint (PORT+1) ----
-const stats = await (await fetch('http://localhost:4000/stats')).json();
+const stats = await (await fetch(process.env.WW_STATS_URL ?? 'http://localhost:4000/stats')).json();
 check(
   stats.sessions >= 1 && stats.world.cities >= 5 && typeof stats.tickP95 === 'number',
   `stats endpoint reports vitals (${stats.sessions} sessions, ${stats.world.cities} cities, tick p95 ${stats.tickP95.toFixed(1)}ms)`,

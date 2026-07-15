@@ -125,3 +125,38 @@ The cautionary tale is **Improbable/SpatialOS**: over half a billion dollars rai
 3. **Subscription deltas** → step 2b, as per-entity version counters for the only two queries we need ("viewport" + "mine").
 
 What we deliberately **don't** build: the module host, arbitrary query subscriptions, multi-tenancy, SDK matrix — ~90% of SpacetimeDB's engineering, ~0% of WorldWar's needs. And because `game.ts` is pure logic, migrating onto the real SpacetimeDB later remains a viable escape hatch if our plumbing ever becomes the bottleneck.
+
+---
+
+## 8. Measured ceiling under realistic AI agents (2026-07-15)
+
+Load source: the persona/goal swarm (`agents/swarm.ts`) — real play (founding,
+building, trading, raiding, diplomacy), decision cadence 60–120 game-minutes,
+server at 1000× with 8 gateways on a 14-core laptop. Gate: action RTT p95 ≤ 2 s
+and world staleness p95 ≤ 10 s.
+
+| Setup | 1000 agents | 1333–1500 agents |
+|---|---|---|
+| Co-located (agents on same laptop) | PASS | FAIL (rtt p95 3.8 s) |
+| Two-machine (agents on Mac mini over LAN) | PASS (rtt p95 300 ms) | FAIL (rtt p95 6.5 s) |
+| Two-machine, generator sharded 3 processes | PASS | FAIL (rtt p95 6.3 s) |
+| Two-machine, **12 gateways** instead of 8 | PASS (rtt p95 465 ms) | FAIL (rtt p95 ~4 s) |
+
+Findings:
+- **The ceiling is real and server-side**: ~1,000–1,300 concurrent *actively
+  playing* agents per box. Moving the load generator off-machine and sharding
+  it into 3 processes changed nothing; the knee is not a test artifact.
+- **The simulation is NOT the bottleneck**: at the knee the sim's tick p95 was
+  10–30 ms and full publication cost 40–60 ms per 2 s cycle (2%–3% duty).
+- **The wall is the gateway tier**, and adding gateways on the same box does
+  not help (12 performed no better than 8): each gateway rebuilds its spatial
+  and owner indexes over the *whole world* every publication, so gateway count
+  multiplies that fixed cost as fast as it divides the per-session work.
+- Path to more per box: make gateways incremental (diff the pub against the
+  previous one instead of re-indexing the world), or ship the sim's own
+  GeoIndex once per pub. Path past one box (unchanged): gateways are stateless
+  WS terminators — spread them across machines in front of the one sim.
+
+Caveat: agents at 1000× think every ~4–7 s real; 1,000 such agents ≈ many more
+*human* players at 1× (humans act far less often), so "1,000 agents" is a
+stress floor for humans, not a cap.

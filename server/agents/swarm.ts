@@ -29,6 +29,9 @@ const RAMP = arg('ramp', '100,250,500').split(',').map(Number);
 const STAGE_S = Number(arg('stage', '45'));
 /** goals | instinct | mixed (half goal-driven, half instinct — the comparison study). */
 const MODE = arg('mode', 'mixed');
+/** Distinct uid namespace per generator process, so several swarm processes
+ * (e.g. sharded across cores/machines) never collide on player identities. */
+const UID_PREFIX = arg('uidPrefix', 'swarm');
 /** Agent decision cadence in GAME-MINUTES (logical time). Two runs at
  * different server speeds then expose agents to the SAME number of decisions
  * per game-day — the research-validity fix for wall-clock cadence. */
@@ -71,7 +74,7 @@ async function spawnAgent(i: number) {
   const gs: GoalState | null = goalDriven
     ? { goal: assignGoal(rng), assignedAt: Date.now(), completedAt: null, opportunist: rng() < 0.5 }
     : null;
-  const client = await AgentClient.connect(URL, `swarm${i}`, `Bot${i}`);
+  const client = await AgentClient.connect(URL, `${UID_PREFIX}${i}`, `Bot${i}`);
   const handle: AgentHandle = { client, stop: false, gs, mem, history: [] };
   agents.push(handle);
   void (async () => {
@@ -164,7 +167,7 @@ const wealth = (h: AgentHandle) =>
 const pct = (a: number[], p: number) => (a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length * p)] : 0);
 
 try {
-  observer = await AgentClient.connect(URL, 'observer0', 'Observer');
+  observer = await AgentClient.connect(URL, `${UID_PREFIX}-observer`, 'Observer');
   observer.setView(-85, -180, 85, 180); // sees the whole world, acts never
 } catch {
   console.log('  (no observer — world-level stats disabled)');
@@ -222,6 +225,8 @@ for (const target of RAMP) {
   rtts.length = 0;
   actionsOk = 0;
   actionsErr = 0;
+  landFails = 0;
+  wealthGated = 0;
   const staleSamples: number[] = [];
   const sampler = setInterval(() => {
     for (let k = 0; k < Math.min(50, agents.length); k++) {

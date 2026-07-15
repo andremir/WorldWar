@@ -258,6 +258,8 @@ function buildState(session: Session, now: number): StateMsg {
     cityRoads: [],
     supplyRoutes: [],
     diplo: { relations: [], incoming: [], outgoing: [], oathbreakerUntil: 0 },
+    alliance: null,
+    chat: [],
     reports: [],
   };
 
@@ -387,7 +389,17 @@ async function handleMessage(session: Session, msg: ClientMsg) {
   if (msg.type === 'view') {
     session.view = parseViewport(msg);
     session.cache = null; // view changed → next push is a full snapshot
+    tell({ t: 'viewLog', sid: session.sid, playerId: session.playerId, view: session.view });
     pushState(session);
+    return;
+  }
+  if (msg.type === 'leaderboard') {
+    const res = await ask<Extract<SimToGw, { t: 'leaderboardRes' }>>({
+      t: 'leaderboard',
+      reqId: ++reqSeq,
+      playerId: session.playerId,
+    });
+    send(session.ws, { type: 'leaderboard', rows: res.rows, you: res.you, alliances: res.alliances });
     return;
   }
   if (msg.type === 'adminStats') {

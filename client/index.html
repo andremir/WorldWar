@@ -19,6 +19,7 @@
         <span class="spacer"></span>
         <span class="dim"><b id="player-count">0</b> empires online-world</span>
         <span class="dim account" id="account-email" title="Signed in"></span>
+        <button id="board-btn" class="link" title="Leaderboard">🏆</button>
         <button id="music-btn" title="Music on/off">🎵</button>
         <button id="admin-btn" class="link hidden" title="Usage stats">🛠 Admin</button>
         <button id="topbar-signout" class="link">Sign out</button>
@@ -41,6 +42,26 @@
       <div id="log" class="hidden">
         <div class="log-title">Reports</div>
         <div id="log-entries"></div>
+      </div>
+
+      <div id="chat" class="hidden">
+        <div class="log-title">💬 Chat</div>
+        <div id="chat-msgs"></div>
+        <div id="chat-bar">
+          <select id="chat-scope"><option value="global">🌍 All</option><option value="alliance">🤝 Alliance</option></select>
+          <input id="chat-input" maxlength="200" placeholder="Say something… (Enter to send)" />
+        </div>
+      </div>
+
+      <div id="board-overlay" class="hidden">
+        <div class="admin-card" style="width:min(720px,94vw)">
+          <div class="admin-head">
+            <h2>🏆 Leaderboard</h2>
+            <span class="spacer"></span>
+            <button id="board-close" class="link">✕ Close</button>
+          </div>
+          <div id="board-body"><p class="dim">Loading…</p></div>
+        </div>
       </div>
 
       <div id="banner" class="hidden"></div>

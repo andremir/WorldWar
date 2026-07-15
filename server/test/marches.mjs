@@ -3,7 +3,7 @@
 // Run against a FRESH server (needs empty Madrid/Beijing spots; see README).
 import WebSocket from 'ws';
 
-const URL = 'ws://localhost:3999';
+const URL = process.env.WW_URL ?? 'ws://localhost:3999';
 const N = Number(process.argv[2] ?? 200);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

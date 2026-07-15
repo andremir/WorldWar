@@ -15,6 +15,7 @@ import {
 import type { User } from 'firebase/auth';
 import type {
   AdminStatsMsg,
+  LeaderboardMsg,
   ArmyView,
   BuildingId,
   CaravanView,
@@ -210,6 +211,8 @@ function handleMessage(msg: ServerMsg) {
     sendView(); // subscribe the server to our current viewport
   } else if (msg.type === 'adminStats') {
     renderAdmin(msg);
+  } else if (msg.type === 'leaderboard') {
+    renderBoard(msg);
   } else if (msg.type === 'needName') {
     // Authenticated, but this account has no empire yet — ask for a name.
     showNameForm();
@@ -314,6 +317,7 @@ function showGame(name: string, email: string | null) {
   $('#join-overlay').classList.add('hidden');
   $('#topbar').classList.remove('hidden');
   $('#log').classList.remove('hidden');
+  $('#chat').classList.remove('hidden');
   $('#empire-name').textContent = `🌍 ${name}`;
   $('#account-email').textContent = email ?? '';
 }
@@ -411,6 +415,82 @@ $('#music-btn').addEventListener('click', () => {
   else music.stop();
   renderMusicBtn();
 });
+
+// ---- chat ----
+
+let lastChatKey = '';
+function renderChat() {
+  const chat = state?.me.chat ?? [];
+  const key = chat.length ? `${chat.length}:${chat[chat.length - 1].at}` : '0';
+  if (key === lastChatKey) return;
+  lastChatKey = key;
+  const box = $('#chat-msgs');
+  box.innerHTML = chat
+    .map(
+      (m) =>
+        `<div class="cm${m.scope === 'alliance' ? ' ally' : ''}"><span class="who">${m.scope === 'alliance' ? '🤝' : ''}${escapeHtml(m.fromName)}:</span> ${escapeHtml(m.text)}</div>`,
+    )
+    .join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+$('#chat-input').addEventListener('keydown', (e) => {
+  if ((e as KeyboardEvent).key !== 'Enter') return;
+  const input = $('#chat-input') as HTMLInputElement;
+  const text = input.value.trim();
+  if (!text) return;
+  const scope = ($('#chat-scope') as HTMLSelectElement).value as 'global' | 'alliance';
+  net.send({ type: 'chat', text, scope });
+  input.value = '';
+});
+
+// ---- leaderboard ----
+
+$('#board-btn').addEventListener('click', () => {
+  $('#board-overlay').classList.remove('hidden');
+  net.send({ type: 'leaderboard' });
+});
+$('#board-close').addEventListener('click', () => $('#board-overlay').classList.add('hidden'));
+$('#board-overlay').addEventListener('click', (e) => {
+  if (e.target === $('#board-overlay')) $('#board-overlay').classList.add('hidden');
+});
+
+function renderBoard(msg: LeaderboardMsg) {
+  const inAlliance = !!state?.me.alliance;
+  const rows = msg.rows
+    .map(
+      (r) => `<tr${r.playerId === myPlayerId ? ' style="color:var(--accent)"' : ''}>
+        <td>${r.rank}</td><td>${r.tag ? `[${escapeHtml(r.tag)}] ` : ''}${escapeHtml(r.name)}</td>
+        <td class="num">${r.cities}</td><td class="num">${r.outposts}</td><td class="num">${r.score}</td></tr>`,
+    )
+    .join('');
+  const youRow =
+    msg.you && msg.you.rank > 20
+      ? `<tr style="color:var(--accent)"><td>${msg.you.rank}</td><td>you</td><td class="num">${msg.you.cities}</td><td class="num">${msg.you.outposts}</td><td class="num">${msg.you.score}</td></tr>`
+      : '';
+  const alliances = msg.alliances.length
+    ? `<h3 style="margin-top:12px">Alliances</h3><table class="admin-table"><thead><tr><th>Tag</th><th>Name</th><th>Members</th><th></th></tr></thead><tbody>` +
+      msg.alliances
+        .map(
+          (a) =>
+            `<tr><td>[${escapeHtml(a.tag)}]</td><td>${escapeHtml(a.name)}</td><td class="num">${a.members}</td>
+             <td>${inAlliance ? '' : `<button class="mini-join" data-join-al="${a.id}">Join</button>`}</td></tr>`,
+        )
+        .join('') +
+      '</tbody></table>'
+    : '';
+  $('#board-body').innerHTML =
+    `<table class="admin-table"><thead><tr><th>#</th><th>Empire</th><th>Cities</th><th>Outposts</th><th>Score</th></tr></thead><tbody>${rows}${youRow}</tbody></table>` +
+    alliances;
+  $('#board-body')
+    .querySelectorAll<HTMLButtonElement>('[data-join-al]')
+    .forEach((b) => {
+      b.onclick = () => {
+        net.send({ type: 'allianceJoin', allianceId: b.dataset.joinAl! });
+        $('#board-overlay').classList.add('hidden');
+      };
+    });
+}
 
 // Browsers block audio until a user gesture — begin on the first one.
 function startMusicOnGesture() {
@@ -755,6 +835,7 @@ function render() {
   renderBanner();
   renderSidebar();
   renderLog();
+  renderChat();
   renderCities();
   renderNodes();
   renderRoads();
@@ -1058,6 +1139,41 @@ function renderSidebar() {
     </div>`;
   }
 
+  // ---- onboarding checklist for new players ----
+  if (cities.length <= 1) {
+    const c0 = cities[0];
+    const myOutposts = state!.world.nodes.filter((n) => n.outpost?.ownerId === myPlayerId).length;
+    const steps: [boolean, string][] = [
+      [cities.length >= 1, 'Found your capital (click land on the map)'],
+      [myOutposts >= 1, 'Claim a resource node 🌲 with an outpost'],
+      [!!c0 && (c0.buildings.barracks ?? 0) >= 1, 'Build a Barracks'],
+      [!!c0 && c0.units.militia > 0, 'Train Militia to defend yourself'],
+      [(state!.me.diplo.relations.length + state!.me.diplo.outgoing.length) > 0 || !!state!.me.alliance, 'Make a friend: offer a truce or join an alliance 🏆'],
+    ];
+    html += '<h3>Getting started</h3>' + steps
+      .map(([done, label]) => `<div class="sub ${done ? 'check' : 'todo-step'}">${done ? '✓' : '○'} ${label}</div>`)
+      .join('');
+  }
+
+  // ---- alliance ----
+  const al = state!.me.alliance;
+  html += '<h3>Alliance</h3>';
+  if (al) {
+    html += `<div class="row"><div class="info">
+      <div class="name">[${escapeHtml(al.tag)}] ${escapeHtml(al.name)}</div>
+      <div class="sub">${al.members.map((m) => escapeHtml(m.name) + (m.id === al.leaderId ? ' 👑' : '')).join(', ')}</div>
+    </div><button class="danger" data-al-leave>Leave</button></div>
+    <div class="sub dim">Allies share a chat channel. Attacking an ally expels and brands you.</div>`;
+  } else {
+    html += `<div class="trade-box">
+      <div class="sub">Found an alliance:</div>
+      <div class="row"><label class="dim">Name</label><input data-key="al-name" maxlength="24" placeholder="Northern League"/></div>
+      <div class="row"><label class="dim">Tag</label><input data-key="al-tag" maxlength="4" placeholder="NL" style="width:64px"/></div>
+      <button data-al-create>🤝 Create alliance</button>
+      <div class="sub dim" style="margin-top:4px">…or join one from the 🏆 leaderboard.</div>
+    </div>`;
+  }
+
   // ---- diplomacy ----
   const diplo = state!.me.diplo;
   if (diplo.oathbreakerUntil || diplo.relations.length || diplo.incoming.length || diplo.outgoing.length) {
@@ -1134,6 +1250,16 @@ function renderSidebar() {
       net.send({ type: 'buildShips', cityId: city.id, count: Number(input.value) });
     };
   }
+  const alCreate = sidebar.querySelector<HTMLButtonElement>('[data-al-create]');
+  if (alCreate) {
+    alCreate.onclick = () => {
+      const name = sidebar.querySelector<HTMLInputElement>('[data-key="al-name"]')!.value;
+      const tag = sidebar.querySelector<HTMLInputElement>('[data-key="al-tag"]')!.value;
+      net.send({ type: 'allianceCreate', name, tag });
+    };
+  }
+  const alLeave = sidebar.querySelector<HTMLButtonElement>('[data-al-leave]');
+  if (alLeave) alLeave.onclick = () => net.send({ type: 'allianceLeave' });
   sidebar.querySelectorAll<HTMLButtonElement>('[data-dip-accept]').forEach((btn) => {
     btn.onclick = () => net.send({ type: 'diploRespond', proposalId: btn.dataset.dipAccept!, accept: true });
   });
@@ -1318,7 +1444,7 @@ function cityPopup(city: CityView, mine: boolean): () => HTMLElement {
   return () => {
     const el = document.createElement('div');
     el.innerHTML = `<b>${escapeHtml(city.name)}</b>${city.oathbreaker ? ' <span title="This ruler broke a truce">🚩</span>' : ''}<br/>
-      <span class="dim">${mine ? 'Your city' : escapeHtml(city.ownerName)} · size ${city.size}${city.oathbreaker ? ' · <span style="color:#e5484d">oathbreaker</span>' : ''}</span>`;
+      <span class="dim">${city.tag ? `[${escapeHtml(city.tag)}] ` : ''}${mine ? 'Your city' : escapeHtml(city.ownerName)} · size ${city.size}${city.oathbreaker ? ' · <span style="color:#e5484d">oathbreaker</span>' : ''}</span>`;
     if (mine) {
       if (city.id !== selectedCityId) {
         const btn = document.createElement('button');

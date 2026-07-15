@@ -50,6 +50,8 @@ const DEFAULT_WEIGHTS: RewardWeights = {
 export interface EnvOptions {
   players?: number;
   gameSpeed?: number;
+  /** Step length in GAME-HOURS (logical time) — preferred over epochMs. */
+  epochGameHours?: number;
   epochMs?: number;
   maxSteps?: number;
   port?: number;
@@ -90,7 +92,9 @@ export class WorldWarEnv {
   constructor(opts: EnvOptions = {}) {
     this.n = opts.players ?? 4;
     this.gameSpeed = opts.gameSpeed ?? 5000;
-    this.epochMs = opts.epochMs ?? 1500;
+    this.epochMs = opts.epochGameHours
+      ? Math.max(100, Math.round((opts.epochGameHours * 3_600_000) / this.gameSpeed))
+      : (opts.epochMs ?? 1500);
     this.maxSteps = opts.maxSteps ?? 100;
     this.weights = { ...DEFAULT_WEIGHTS, ...opts.rewardWeights };
     this.port = opts.port ?? 4100 + Math.floor(Math.random() * 800);

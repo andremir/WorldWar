@@ -66,6 +66,8 @@ export interface CityView {
   size: number;
   /** Owner recently broke a truce — publicly visible mark. */
   oathbreaker?: boolean;
+  /** Owner's alliance tag. */
+  tag?: string;
 }
 
 export interface UpgradeInfo {
@@ -178,6 +180,41 @@ export interface SupplyRouteView {
   until: number;
 }
 
+// ---- social layer ----
+
+export interface ChatMsgView {
+  at: number;
+  fromId: string;
+  fromName: string;
+  scope: 'global' | 'alliance';
+  text: string;
+}
+
+export interface AllianceView {
+  id: string;
+  name: string;
+  tag: string;
+  leaderId: string;
+  members: { id: string; name: string; cities: number }[];
+}
+
+export interface LeaderboardRow {
+  rank: number;
+  playerId: string;
+  name: string;
+  tag: string | null;
+  cities: number;
+  outposts: number;
+  score: number;
+}
+
+export interface LeaderboardMsg {
+  type: 'leaderboard';
+  rows: LeaderboardRow[];
+  you: LeaderboardRow | null;
+  alliances: { id: string; name: string; tag: string; members: number }[];
+}
+
 // ---- diplomacy ----
 
 export type DiploKind = 'truce' | 'peace' | 'tribute';
@@ -285,6 +322,10 @@ export interface StateMsg {
     supplyRoutes: SupplyRouteView[];
     /** Truces, tribute obligations, and pending proposals. */
     diplo: DiploView;
+    /** Your alliance, or null. */
+    alliance: AllianceView | null;
+    /** Recent chat visible to you (global + your alliance). */
+    chat: ChatMsgView[];
     reports: Report[];
   };
   world: {
@@ -363,6 +404,7 @@ export type ServerMsg =
   // Correlated result for an action that carried an `aid`: exactly one ack per
   // action, sent only after the action is APPLIED AND DURABLE (WAL-committed).
   | { type: 'ack'; aid: string; ok: boolean; error?: string }
+  | LeaderboardMsg
   | AdminStatsMsg
   // Firebase token verified, but this account has no empire yet — client should
   // prompt for a name and re-send `auth` with it.
@@ -418,6 +460,12 @@ type ClientMsgBody =
   // truce (durationHrs), or offer permanent peace. The target gets a proposal.
   | { type: 'diplo'; toPlayerId: string; kind: DiploKind; cargo?: Partial<Resources>; durationHrs?: number }
   | { type: 'diploRespond'; proposalId: string; accept: boolean }
+  // Social layer: chat (global or alliance scope), alliances, leaderboard.
+  | { type: 'chat'; text: string; scope?: 'global' | 'alliance' }
+  | { type: 'allianceCreate'; name: string; tag: string }
+  | { type: 'allianceJoin'; allianceId: string }
+  | { type: 'allianceLeave' }
+  | { type: 'leaderboard' }
   | {
       type: 'attack';
       cityId: string;

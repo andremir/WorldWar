@@ -1,10 +1,13 @@
 import type {
   ArmyView,
   BuildingId,
+  AllianceView,
   CaravanView,
+  ChatMsgView,
   CityRoadView,
   CityView,
   DiploView,
+  LeaderboardRow,
   LatLng,
   MyCityView,
   NewCityInfo,
@@ -92,6 +95,8 @@ export interface Player {
   createdAt: number;
   /** Publicly marked a truce-breaker until this time (0 = clean record). */
   oathbreakerUntil: number;
+  /** Alliance membership, or null. */
+  allianceId: string | null;
   /** Usage stats for the admin panel (best-effort: not WAL-journaled). */
   stats: PlayerStats;
 }
@@ -106,6 +111,29 @@ export interface PlayerStats {
   totalOnlineMs: number;
   /** Most recent ended sessions, newest last (capped). */
   sessions: { at: number; durMs: number }[];
+}
+
+/**
+ * Research ledger event: who did what to whom, where, with what outcome.
+ * Emitted by the sim into an append-only JSONL separate from the recovery WAL
+ * (see RESEARCH env in index.ts). Consumers reconstruct interaction graphs.
+ */
+export interface ResearchEvent {
+  t: number;
+  kind:
+    | 'battle'
+    | 'delivery'
+    | 'diplo_propose'
+    | 'diplo_respond'
+    | 'truce_break'
+    | 'ally_betray'
+    | 'alliance'
+    | 'conquest'
+    | 'sack';
+  a: string;
+  b?: string;
+  loc?: [number, number];
+  d?: Record<string, unknown>;
 }
 
 export function emptyStats(): PlayerStats {
@@ -264,6 +292,26 @@ export interface PairRelation {
   tribute: { payerId: string; cargo: Resources; until: number; routeId: string | null } | null;
 }
 
+export interface Alliance {
+  id: string;
+  name: string;
+  tag: string;
+  leaderId: string;
+  memberIds: string[];
+}
+
+export interface ChatEntry {
+  at: number;
+  fromId: string;
+  scope: 'global' | 'alliance';
+  /** Alliance the message belongs to (scope 'alliance' only). */
+  allianceId?: string;
+  text: string;
+}
+
+const CHAT_RING = 200;
+const ALLIANCE_MAX_MEMBERS = 20;
+
 export interface DiploProposal {
   id: string;
   fromId: string;
@@ -300,6 +348,10 @@ export interface World {
   supplyRoutes: Record<string, SupplyRoute>;
   /** Pair relations (truces, tribute obligations), keyed by sorted "a|b". */
   diplo: Record<string, PairRelation>;
+  /** Alliances by id. */
+  alliances: Record<string, Alliance>;
+  /** Chat ring buffer (last CHAT_RING messages, global + alliance scoped). */
+  chat: ChatEntry[];
   /** Open diplomatic proposals awaiting a response. */
   proposals: Record<string, DiploProposal>;
   nextId: number;
@@ -320,6 +372,8 @@ export function emptyWorld(): World {
     cityRoads: {},
     supplyRoutes: {},
     diplo: {},
+    alliances: {},
+    chat: [],
     proposals: {},
     nextId: 1,
     rngState: 0x9e3779b9,
@@ -434,12 +488,18 @@ export class Game {
   private uidIndex = new Map<string, string>();
   /** Rotating cursor for the per-tick supply-route dispatch budget. */
   private routeCursor = 0;
+  /** Research ledger hook (no-op unless the host wires it). */
+  onEvent: ((e: ResearchEvent) => void) | null = null;
+  private emit(e: ResearchEvent) {
+    if (this.onEvent) this.onEvent(e);
+  }
 
   constructor(
     public world: World,
     /** Injected clock — replay and research harnesses substitute logical time. */
     private clock: () => number = Date.now,
   ) {
+    void 0;
     for (const c of Object.values(world.cities)) this.cityIndex.insert(c.id, c.lat, c.lng);
     for (const n of Object.values(world.nodes)) this.nodeIndex.insert(n.id, n.lat, n.lng);
     for (const p of Object.values(world.players)) this.uidIndex.set(p.uid, p.id);
@@ -483,6 +543,7 @@ export class Game {
       reports: [],
       createdAt: now,
       oathbreakerUntil: 0,
+      allianceId: null,
       stats: emptyStats(),
     };
     this.world.players[id] = player;
@@ -1064,6 +1125,149 @@ export class Game {
     this.report(player.id, '🔁 Supply route closed.', this.clock());
   }
 
+  // ---- social layer ----
+
+  postChat(player: Player, textIn: unknown, scopeIn: unknown, now: number) {
+    const text = String(textIn ?? '').trim().slice(0, 200);
+    if (!text) throw new Error('Say something.');
+    const scope = scopeIn === 'alliance' ? 'alliance' : 'global';
+    if (scope === 'alliance' && !player.allianceId) throw new Error('You are not in an alliance.');
+    this.world.chat.push({
+      at: now,
+      fromId: player.id,
+      scope,
+      ...(scope === 'alliance' ? { allianceId: player.allianceId! } : {}),
+      text,
+    });
+    if (this.world.chat.length > CHAT_RING) this.world.chat.splice(0, this.world.chat.length - CHAT_RING);
+  }
+
+  createAlliance(player: Player, nameIn: unknown, tagIn: unknown, now: number) {
+    if (player.allianceId) throw new Error('Leave your current alliance first.');
+    const name = String(nameIn ?? '').trim().slice(0, 24);
+    const tag = String(tagIn ?? '').trim().toUpperCase().slice(0, 4);
+    if (name.length < 3) throw new Error('Alliance name needs at least 3 characters.');
+    if (!/^[A-Z0-9]{2,4}$/.test(tag)) throw new Error('Tag must be 2-4 letters/numbers.');
+    if (Object.values(this.world.alliances).some((a) => a.tag === tag)) throw new Error('That tag is taken.');
+    const id = this.newId('al');
+    this.world.alliances[id] = { id, name, tag, leaderId: player.id, memberIds: [player.id] };
+    player.allianceId = id;
+    this.emit({ t: now, kind: 'alliance', a: player.id, d: { op: 'create', tag } });
+    this.report(player.id, `🤝 Alliance [${tag}] ${name} founded. Others can join from the leaderboard.`, now);
+  }
+
+  joinAlliance(player: Player, allianceId: string, now: number) {
+    if (player.allianceId) throw new Error('Leave your current alliance first.');
+    const al = this.world.alliances[String(allianceId)];
+    if (!al) throw new Error('That alliance no longer exists.');
+    if (al.memberIds.length >= ALLIANCE_MAX_MEMBERS) throw new Error('That alliance is full.');
+    al.memberIds.push(player.id);
+    player.allianceId = al.id;
+    this.emit({ t: now, kind: 'alliance', a: player.id, d: { op: 'join', tag: al.tag } });
+    this.report(player.id, `🤝 You joined [${al.tag}] ${al.name}.`, now);
+    for (const mid of al.memberIds) {
+      if (mid !== player.id) this.report(mid, `🤝 ${player.name} joined the alliance.`, now);
+    }
+  }
+
+  leaveAlliance(player: Player, now: number) {
+    const al = player.allianceId ? this.world.alliances[player.allianceId] : null;
+    if (!al) throw new Error('You are not in an alliance.');
+    this.removeFromAlliance(player, al, now, 'left');
+  }
+
+  private removeFromAlliance(player: Player, al: Alliance, now: number, verb: string) {
+    al.memberIds = al.memberIds.filter((id) => id !== player.id);
+    player.allianceId = null;
+    if (al.memberIds.length === 0) {
+      delete this.world.alliances[al.id];
+    } else {
+      if (al.leaderId === player.id) al.leaderId = al.memberIds[0];
+      for (const mid of al.memberIds) this.report(mid, `🤝 ${player.name} ${verb} the alliance.`, now);
+    }
+    this.report(player.id, `🤝 You ${verb} [${al.tag}] ${al.name}.`, now);
+  }
+
+  allianceView(player: Player): AllianceView | null {
+    const al = player.allianceId ? this.world.alliances[player.allianceId] : null;
+    if (!al) return null;
+    return {
+      id: al.id,
+      name: al.name,
+      tag: al.tag,
+      leaderId: al.leaderId,
+      members: al.memberIds
+        .map((id) => this.world.players[id])
+        .filter((p) => p)
+        .map((p) => ({ id: p.id, name: p.name, cities: p.cityIds.length })),
+    };
+  }
+
+  allianceTagOf(playerId: string): string | null {
+    const p = this.world.players[playerId];
+    const al = p?.allianceId ? this.world.alliances[p.allianceId] : null;
+    return al?.tag ?? null;
+  }
+
+  /** Top empires by score; cheap enough to compute on request. */
+  leaderboard(requesterId: string | null, now: number): {
+    rows: LeaderboardRow[];
+    you: LeaderboardRow | null;
+    alliances: { id: string; name: string; tag: string; members: number }[];
+  } {
+    const outpostsBy = new Map<string, number>();
+    for (const n of Object.values(this.world.nodes)) {
+      if (n.outpost) {
+        const c = this.world.cities[n.outpost.cityId];
+        if (c) outpostsBy.set(c.ownerId, (outpostsBy.get(c.ownerId) ?? 0) + 1);
+      }
+    }
+    const levelsBy = new Map<string, number>();
+    for (const c of Object.values(this.world.cities)) {
+      const lv = Object.values(c.buildings).reduce((s, x) => s + x, 0);
+      levelsBy.set(c.ownerId, (levelsBy.get(c.ownerId) ?? 0) + lv);
+    }
+    const scored = Object.values(this.world.players)
+      .filter((p) => p.cityIds.length > 0)
+      .map((p) => ({
+        playerId: p.id,
+        name: p.name,
+        tag: this.allianceTagOf(p.id),
+        cities: p.cityIds.length,
+        outposts: outpostsBy.get(p.id) ?? 0,
+        score: p.cityIds.length * 25 + (outpostsBy.get(p.id) ?? 0) * 5 + (levelsBy.get(p.id) ?? 0) * 3,
+      }))
+      .sort((a, b) => b.score - a.score)
+      .map((r, i) => ({ rank: i + 1, ...r }));
+    void now;
+    return {
+      rows: scored.slice(0, 20),
+      you: requesterId ? (scored.find((r) => r.playerId === requesterId) ?? null) : null,
+      alliances: Object.values(this.world.alliances).map((a) => ({
+        id: a.id,
+        name: a.name,
+        tag: a.tag,
+        members: a.memberIds.length,
+      })),
+    };
+  }
+
+  /** Chat visible to a player: global + their alliance, newest last. */
+  chatFor(player: Player | undefined, limit = 40): ChatMsgView[] {
+    const out: ChatMsgView[] = [];
+    for (const c of this.world.chat) {
+      if (c.scope === 'alliance' && (!player || c.allianceId !== player.allianceId)) continue;
+      out.push({
+        at: c.at,
+        fromId: c.fromId,
+        fromName: this.world.players[c.fromId]?.name ?? '???',
+        scope: c.scope,
+        text: c.text,
+      });
+    }
+    return out.slice(-limit);
+  }
+
   // ---- diplomacy ----
 
   private pairKey(a: string, b: string): string {
@@ -1140,6 +1344,7 @@ export class Game {
         : kind === 'peace'
           ? 'offers permanent peace'
           : `offers a ${durationHrs}h truce`;
+    this.emit({ t: now, kind: 'diplo_propose', a: player.id, b: target.id, d: { kind, durationHrs, cargo } });
     this.report(target.id, `🕊 ${player.name} ${what}. Respond in Diplomacy.`, now);
     this.report(player.id, `🕊 Proposal sent to ${target.name}.`, now);
   }
@@ -1151,6 +1356,7 @@ export class Game {
     delete this.world.proposals[proposalId];
     const from = this.world.players[prop.fromId];
     if (!from) return;
+    this.emit({ t: now, kind: 'diplo_respond', a: player.id, b: from.id, d: { kind: prop.kind, accept } });
 
     if (!accept) {
       this.report(from.id, `🕊 ${player.name} rejected your ${prop.kind} proposal.`, now);
@@ -1497,10 +1703,22 @@ export class Game {
     // any tribute deal, and publicly marks the attacker an oathbreaker.
     // Betrayal is a choice, not an error.
     if (targetOwnerId && targetOwnerId !== player.id) {
+      // Attacking an ALLY expels you from the alliance and brands you.
+      const victim0 = this.world.players[targetOwnerId];
+      if (player.allianceId && victim0?.allianceId === player.allianceId) {
+        const al = this.world.alliances[player.allianceId];
+        if (al) {
+          this.emit({ t: now, kind: 'ally_betray', a: player.id, b: targetOwnerId, d: { alliance: al.tag } });
+          this.removeFromAlliance(player, al, now, 'BETRAYED');
+          player.oathbreakerUntil = now + hrs(OATHBREAKER_HRS);
+          this.report(player.id, `🚩 You attacked your own ally — expelled and marked an oathbreaker.`, now);
+        }
+      }
       const rel = this.relation(player.id, targetOwnerId);
       if (rel.truceUntil > now) {
         rel.truceUntil = 0;
         player.oathbreakerUntil = now + hrs(OATHBREAKER_HRS);
+        this.emit({ t: now, kind: 'truce_break', a: player.id, b: targetOwnerId });
         const victim = this.world.players[targetOwnerId];
         this.report(player.id, `🚩 You broke your truce with ${victim?.name ?? '???'} — you are marked an oathbreaker.`, now);
         if (victim) this.report(victim.id, `🚩 ${player.name} BROKE THE TRUCE! They are marked an oathbreaker.`, now);
@@ -1692,6 +1910,21 @@ export class Game {
     }
   }
 
+  private emitDelivery(caravan: Caravan, now: number) {
+    const to = this.world.cities[caravan.destCityId ?? ''];
+    this.emit({
+      t: now,
+      kind: 'delivery',
+      a: caravan.ownerId,
+      b: to?.ownerId,
+      loc: to ? [to.lat, to.lng] : undefined,
+      d: {
+        kind: caravan.kind,
+        cargoTotal: Math.round(caravan.cargo.food + caravan.cargo.wood + caravan.cargo.stone + caravan.cargo.gold),
+      },
+    });
+  }
+
   private dispatchCaravan(node: ResourceNode, now: number) {
     const o = node.outpost!;
     const city = this.world.cities[o.cityId];
@@ -1728,6 +1961,7 @@ export class Game {
   }
 
   private caravanArrived(caravan: Caravan, now: number) {
+    this.emitDelivery(caravan, now);
     const dest = this.world.cities[caravan.destCityId];
     const total = Math.round(
       caravan.cargo.food + caravan.cargo.wood + caravan.cargo.stone + caravan.cargo.gold,
@@ -1960,19 +2194,28 @@ export class Game {
     defPower += 10;
 
     const attackerWins = atkPower > defPower;
+    this.emit({
+      t: now,
+      kind: 'battle',
+      a: army.ownerId,
+      b: city.ownerId,
+      loc: [city.lat, city.lng],
+      d: { intent: army.intent ?? 'raid', atkPower, defPower, win: attackerWins },
+    });
     if (attackerWins) {
-      const lossRatio = Math.min(0.95, Math.pow(defPower / atkPower, 1.5));
+      // Rules v3: decisive victories are cheaper (exponent up) — war must pay.
+      const lossRatio = Math.min(0.95, Math.pow(defPower / atkPower, 1.8));
       for (const u of UNIT_IDS) army.units[u] = Math.floor(army.units[u] * (1 - lossRatio));
       city.units = zeroUnits(); // garrison destroyed
       // Catapults breach the walls.
       if (city.buildings.wall > 0 && army.units.catapult > 0) {
         city.buildings.wall = Math.max(0, city.buildings.wall - Math.ceil(army.units.catapult / 5));
       }
-      // Loot up to half the stockpile, capped by carry capacity.
+      // Rules v3: loot up to 65% of the stockpile (was 50%), carry-capped.
       let capacity = 0;
       for (const u of UNIT_IDS) capacity += army.units[u] * UNITS[u].carry;
       for (const r of RES_IDS) {
-        const take = Math.min(city.resources[r] * 0.5, capacity / 4);
+        const take = Math.min(city.resources[r] * 0.65, capacity / 3);
         army.loot[r] = Math.round(take);
         city.resources[r] -= take;
       }
@@ -1985,11 +2228,13 @@ export class Game {
 
       // CONQUER: siege breached the walls, you have room → the city is yours.
       if (intent === 'conquer' && hasSiege && wallsDown && hasRoom) {
+        this.emit({ t: now, kind: 'conquest', a: army.ownerId, b: city.ownerId, loc: [city.lat, city.lng], d: { city: city.name } });
         this.captureCity(army, city, attacker!, defender, now);
         return;
       }
       // SACK: siege engines demolish the city's buildings (it stays with its owner).
       if ((intent === 'sack' || intent === 'conquer') && hasSiege) {
+        this.emit({ t: now, kind: 'sack', a: army.ownerId, b: city.ownerId, loc: [city.lat, city.lng], d: { city: city.name } });
         this.sackCity(city, army, now);
         if (attacker) this.report(attacker.id, `🔥 Sacked ${city.name} — its buildings lie in ruins${loot ? `, looted ${loot}` : ''}.`, now);
         if (defender) this.report(defender.id, `🔥 ${attacker?.name ?? 'An army'} sacked ${city.name} — buildings destroyed, ${loot} looted.`, now);
@@ -2095,6 +2340,9 @@ export class Game {
       lng: city.lng,
       size: city.buildings.townhall,
       ...((owner?.oathbreakerUntil ?? 0) > this.clock() ? { oathbreaker: true } : {}),
+      ...(owner?.allianceId && this.world.alliances[owner.allianceId]
+        ? { tag: this.world.alliances[owner.allianceId].tag }
+        : {}),
     };
   }
 
@@ -2403,6 +2651,8 @@ export class Game {
         diplo: player
           ? this.diploViewFrom(player, now, relsBy.get(pid) ?? [], inBy.get(pid) ?? [], outBy.get(pid) ?? [])
           : { relations: [], incoming: [], outgoing: [], oathbreakerUntil: 0 },
+        alliance: player ? this.allianceView(player) : null,
+        chat: this.chatFor(player),
         reports: player ? [...player.reports].reverse() : [],
       });
     }
@@ -2420,5 +2670,7 @@ export interface MeBlockShape {
   cityRoads: CityRoadView[];
   supplyRoutes: SupplyRouteView[];
   diplo: DiploView;
+  alliance: AllianceView | null;
+  chat: ChatMsgView[];
   reports: Report[];
 }

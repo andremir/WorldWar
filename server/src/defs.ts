@@ -27,7 +27,7 @@ export const MIN_CITY_DISTANCE_KM = 15;
  * Bump on ANY change to game rules/balance so research runs are comparable:
  * two results with different RULES_VERSION must never be pooled.
  */
-export const RULES_VERSION = 2;
+export const RULES_VERSION = 3;
 
 /** Max cities one player may hold: a capital plus up to 20 colonies. */
 export const MAX_CITIES = 21;
@@ -142,8 +142,8 @@ export const UNITS: Record<UnitId, UnitDef> = {
     defense: 12,
     speedKmh: 60,
     waterSpeedKmh: 0,
-    carry: 60,
-    cost: { food: 60, wood: 30, stone: 0, gold: 10 },
+    carry: 90,
+    cost: { food: 45, wood: 20, stone: 0, gold: 5 },
     baseTimeSec: 300,
   },
   knight: {
@@ -152,8 +152,8 @@ export const UNITS: Record<UnitId, UnitDef> = {
     defense: 25,
     speedKmh: 120,
     waterSpeedKmh: 0,
-    carry: 100,
-    cost: { food: 140, wood: 40, stone: 0, gold: 80 },
+    carry: 150,
+    cost: { food: 110, wood: 35, stone: 0, gold: 60 },
     baseTimeSec: 720,
   },
   catapult: {
