@@ -20,6 +20,17 @@ import { fileURLToPath } from 'node:url';
 
 const LAB_DIR = dirname(fileURLToPath(import.meta.url));
 const SERVER_DIR = join(LAB_DIR, '..', '..');
+
+// Secrets (ANTHROPIC_API_KEY, …) live in server/.env — gitignored, same file
+// the game server uses. Real environment variables take precedence.
+try {
+  for (const line of readFileSync(join(SERVER_DIR, '.env'), 'utf8').split('\n')) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2];
+  }
+} catch {
+  /* no .env — fine */
+}
 const RESULTS_DIR = join(LAB_DIR, '..', 'results');
 const STATE_FILE = join(RESULTS_DIR, 'lab-state.json');
 const PORT = Number(process.env.LAB_PORT ?? 4600);
