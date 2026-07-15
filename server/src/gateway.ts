@@ -287,6 +287,7 @@ function buildState(session: Session, now: number, includeRoads = true): StateMs
     diplo: { relations: [], incoming: [], outgoing: [], oathbreakerUntil: 0 },
     alliance: null,
     chat: [],
+    orders: [],
     reports: [],
   };
 

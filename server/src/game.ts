@@ -9,8 +9,11 @@ import type {
   DiploView,
   LeaderboardRow,
   LatLng,
+  MarketQuote,
+  MarketRes,
   MyCityView,
   NewCityInfo,
+  OrderView,
   NodeType,
   NodeView,
   PathPoint,
@@ -32,6 +35,11 @@ import {
   GAME_SPEED,
   GOLD_PER_CITY,
   citiesAllowed,
+  MARKET_MAX_OPEN_ORDERS,
+  MARKET_MAX_PRICE,
+  MARKET_MIN_PRICE,
+  MARKET_ORDER_TTL_H,
+  MARKET_RANGE_KM,
   MAX_CITIES,
   MAX_OUTPOST_RANGE_KM,
   MAX_SUPPLY_ROUTES,
@@ -129,7 +137,8 @@ export interface ResearchEvent {
     | 'ally_betray'
     | 'alliance'
     | 'conquest'
-    | 'sack';
+    | 'sack'
+    | 'market_trade';
   a: string;
   b?: string;
   loc?: [number, number];
@@ -193,6 +202,8 @@ export interface City {
   /** Merchant Ships available for sea-road cargo. */
   merchantShips: number;
   shipBuild: { count: number; finishAt: number } | null;
+  /** Last trade price per resource on this city's book (the price signal). */
+  lastPrice?: Partial<Record<MarketRes, number>>;
 }
 
 export interface Outpost {
@@ -237,7 +248,7 @@ export interface Caravan {
   id: string;
   ownerId: string;
   /** harvest = outpost→city; transfer = your city→your city; tribute = your city→another player. */
-  kind: 'harvest' | 'transfer' | 'tribute';
+  kind: 'harvest' | 'transfer' | 'tribute' | 'trade';
   /** Set only for harvest caravans (the outpost of origin). */
   nodeId?: string;
   /** Origin city for transfer/tribute (needed to return escorts). */
@@ -338,6 +349,22 @@ export interface CityRoad {
   path: LatLng[];
 }
 
+/** A live limit order. Escrow is taken at placement (goods for sells, gold
+ * for buys) and returned on cancel/expiry, so fills can never double-spend. */
+export interface MarketOrder {
+  id: string;
+  cityId: string;
+  ownerId: string;
+  res: MarketRes;
+  side: 'buy' | 'sell';
+  /** Remaining unfilled quantity. */
+  qty: number;
+  /** Limit price, gold per unit. */
+  price: number;
+  placedAt: number;
+  expiresAt: number;
+}
+
 export interface World {
   players: Record<string, Player>;
   cities: Record<string, City>;
@@ -346,6 +373,8 @@ export interface World {
   caravans: Record<string, Caravan>;
   cityRoads: Record<string, CityRoad>;
   supplyRoutes: Record<string, SupplyRoute>;
+  /** Open market orders by id (books are per posting city). */
+  orders: Record<string, MarketOrder>;
   /** Pair relations (truces, tribute obligations), keyed by sorted "a|b". */
   diplo: Record<string, PairRelation>;
   /** Alliances by id. */
@@ -371,6 +400,7 @@ export function emptyWorld(): World {
     caravans: {},
     cityRoads: {},
     supplyRoutes: {},
+    orders: {},
     diplo: {},
     alliances: {},
     chat: [],
@@ -488,6 +518,8 @@ export class Game {
   private uidIndex = new Map<string, string>();
   /** Rotating cursor for the per-tick supply-route dispatch budget. */
   private routeCursor = 0;
+  /** cityId → open order ids on that city's book (quotes without world scans). */
+  private ordersByCity = new Map<string, Set<string>>();
   /** Research ledger hook (no-op unless the host wires it). */
   onEvent: ((e: ResearchEvent) => void) | null = null;
   private emit(e: ResearchEvent) {
@@ -503,6 +535,7 @@ export class Game {
     for (const c of Object.values(world.cities)) this.cityIndex.insert(c.id, c.lat, c.lng);
     for (const n of Object.values(world.nodes)) this.nodeIndex.insert(n.id, n.lat, n.lng);
     for (const p of Object.values(world.players)) this.uidIndex.set(p.uid, p.id);
+    for (const o of Object.values(world.orders ?? {})) this.indexOrder(o);
   }
 
   private newId(prefix: string): string {
@@ -1781,6 +1814,7 @@ export class Game {
   // ---- tick ----
 
   tick(now: number) {
+    this.expireOrders(now);
     for (const city of Object.values(this.world.cities)) {
       if (city.buildQueue && city.buildQueue.finishAt <= now) {
         city.buildings[city.buildQueue.building] = city.buildQueue.toLevel;
@@ -1972,6 +2006,8 @@ export class Game {
         this.report(dest.ownerId, `📦 Caravan delivered ${total} goods to ${dest.name}.`, now);
       } else if (caravan.kind === 'transfer') {
         this.report(dest.ownerId, `🚚 Transfer of ${total} arrived at ${dest.name}.`, now);
+      } else if (caravan.kind === 'trade') {
+        this.report(dest.ownerId, `📈 Market goods (${total}) delivered to ${dest.name}.`, now);
       } else {
         // tribute: sender and recipient are different players.
         const sender = this.world.players[caravan.ownerId];
@@ -2329,8 +2365,231 @@ export class Game {
 
   // ---- views ----
 
+  // ---- city markets (rules v4) ----
+  // Limit orders with escrow, price-time priority, maker pricing. Matching is
+  // range-limited (MARKET_RANGE_KM) so scarcity is LOCAL; goods settle by real
+  // caravan (raidable, needs ships across water), so arbitrage takes time and
+  // risk. Fully deterministic — no rand() — so WAL replay reproduces markets.
+
+  private indexOrder(o: MarketOrder) {
+    let set = this.ordersByCity.get(o.cityId);
+    if (!set) this.ordersByCity.set(o.cityId, (set = new Set()));
+    set.add(o.id);
+  }
+
+  private unindexOrder(o: MarketOrder) {
+    this.ordersByCity.get(o.cityId)?.delete(o.id);
+  }
+
+  /** Return an order's remaining escrow to its posting city. */
+  private refundOrder(o: MarketOrder, now: number) {
+    const city = this.world.cities[o.cityId];
+    if (!city) return; // city fell — escrow was part of the spoils of history
+    const goods = zeroRes();
+    if (o.side === 'sell') goods[o.res] = o.qty;
+    else goods.gold = o.qty * o.price;
+    this.deposit(city, goods, now);
+  }
+
+  placeOrder(
+    playerId: string,
+    cityId: string,
+    res: MarketRes,
+    side: 'buy' | 'sell',
+    qtyIn: number,
+    priceIn: number,
+    now: number,
+  ): { orderId: string | null; filled: number } {
+    const city = this.world.cities[cityId];
+    if (!city || city.ownerId !== playerId) throw new Error('Post orders from a city you own.');
+    if (res !== 'food' && res !== 'wood' && res !== 'stone') {
+      throw new Error('Tradeable goods: food, wood, stone (gold is the currency).');
+    }
+    if (side !== 'buy' && side !== 'sell') throw new Error('Order side must be buy or sell.');
+    const qty = Math.floor(Number(qtyIn));
+    const price = Math.round(Number(priceIn) * 100) / 100;
+    if (!Number.isFinite(qty) || qty < 1 || qty > 1_000_000) throw new Error('Quantity must be at least 1.');
+    if (!Number.isFinite(price) || price < MARKET_MIN_PRICE || price > MARKET_MAX_PRICE) {
+      throw new Error(`Price must be ${MARKET_MIN_PRICE}–${MARKET_MAX_PRICE} gold per unit.`);
+    }
+    let open = 0;
+    for (const o of Object.values(this.world.orders)) if (o.ownerId === playerId) open++;
+    if (open >= MARKET_MAX_OPEN_ORDERS) throw new Error(`You already have ${MARKET_MAX_OPEN_ORDERS} open orders.`);
+
+    this.applyProduction(city, now);
+    if (side === 'sell') {
+      if (city.resources[res] < qty) throw new Error(`Not enough ${res} in ${city.name} to sell.`);
+      city.resources[res] -= qty;
+    } else {
+      const cost = qty * price;
+      if (city.resources.gold < cost) {
+        throw new Error(`Need ${Math.ceil(cost)} gold in ${city.name} to back that bid.`);
+      }
+      city.resources.gold -= cost;
+    }
+
+    const order: MarketOrder = {
+      id: this.newId('o'),
+      cityId,
+      ownerId: playerId,
+      res,
+      side,
+      qty,
+      price,
+      placedAt: now,
+      // Clamp like proposals: at silly game speeds an order must still live
+      // long enough for a human (or a test) to interact with it.
+      expiresAt: now + Math.max(hrs(MARKET_ORDER_TTL_H), 300_000),
+    };
+    const filled = this.matchOrder(order, city, now);
+    if (order.qty > 0) {
+      this.world.orders[order.id] = order;
+      this.indexOrder(order);
+      return { orderId: order.id, filled };
+    }
+    return { orderId: null, filled };
+  }
+
+  /** Cross the taker against resting orders. Maker's price wins (price
+   * improvement goes to the taker). Returns total quantity filled. */
+  private matchOrder(taker: MarketOrder, takerCity: City, now: number): number {
+    const cands: MarketOrder[] = [];
+    for (const o of Object.values(this.world.orders)) {
+      if (o.res !== taker.res || o.side === taker.side || o.ownerId === taker.ownerId) continue;
+      const crosses = taker.side === 'buy' ? o.price <= taker.price : o.price >= taker.price;
+      if (!crosses) continue;
+      const oc = this.world.cities[o.cityId];
+      if (!oc) continue;
+      if (haversineKm(takerCity.lat, takerCity.lng, oc.lat, oc.lng) > MARKET_RANGE_KM) continue;
+      cands.push(o);
+    }
+    // Best price first, then oldest, then id — fully deterministic for replay.
+    cands.sort(
+      (a, b) =>
+        (taker.side === 'buy' ? a.price - b.price : b.price - a.price) ||
+        a.placedAt - b.placedAt ||
+        (a.id < b.id ? -1 : 1),
+    );
+
+    let filled = 0;
+    for (const maker of cands) {
+      if (taker.qty <= 0) break;
+      const makerCity = this.world.cities[maker.cityId]!;
+      const fill = Math.min(taker.qty, maker.qty);
+      const tradePrice = maker.price;
+      const seller = taker.side === 'sell' ? taker : maker;
+      const buyer = taker.side === 'sell' ? maker : taker;
+      const sellerCity = taker.side === 'sell' ? takerCity : makerCity;
+      const buyerCity = taker.side === 'sell' ? makerCity : takerCity;
+
+      // Goods must physically travel; an unreachable pairing (sea route, no
+      // ships) is skipped and the maker stays on the book.
+      const cargo = zeroRes();
+      cargo[taker.res] = fill;
+      let caravan: Caravan;
+      try {
+        caravan = this.dispatchTransfer(seller.ownerId, sellerCity, buyerCity, cargo, undefined, undefined, now);
+      } catch {
+        continue;
+      }
+      caravan.kind = 'trade';
+
+      // Gold settles instantly: seller is paid the trade price; the buyer
+      // escrowed at their limit, so any price improvement is refunded.
+      this.deposit(sellerCity, { ...zeroRes(), gold: fill * tradePrice }, now);
+      const refund = fill * (buyer.price - tradePrice);
+      if (refund > 0) this.deposit(buyerCity, { ...zeroRes(), gold: refund }, now);
+
+      taker.qty -= fill;
+      maker.qty -= fill;
+      filled += fill;
+      if (maker.qty <= 0) {
+        delete this.world.orders[maker.id];
+        this.unindexOrder(maker);
+      }
+      takerCity.lastPrice = { ...(takerCity.lastPrice ?? {}), [taker.res]: tradePrice };
+      makerCity.lastPrice = { ...(makerCity.lastPrice ?? {}), [taker.res]: tradePrice };
+
+      const buyerName = this.world.players[buyer.ownerId]?.name ?? '???';
+      const sellerName = this.world.players[seller.ownerId]?.name ?? '???';
+      this.report(seller.ownerId, `💰 Sold ${fill} ${taker.res} @ ${tradePrice}g to ${buyerName} (${buyerCity.name}).`, now);
+      this.report(buyer.ownerId, `🛒 Bought ${fill} ${taker.res} @ ${tradePrice}g from ${sellerName} — caravan en route to ${buyerCity.name}.`, now);
+      this.emit({
+        t: now,
+        kind: 'market_trade',
+        a: buyer.ownerId,
+        b: seller.ownerId,
+        loc: [buyerCity.lat, buyerCity.lng],
+        d: { res: taker.res, qty: fill, price: tradePrice, from: sellerCity.id, to: buyerCity.id },
+      });
+    }
+    return filled;
+  }
+
+  cancelOrder(playerId: string, orderId: string, now: number) {
+    const o = this.world.orders[orderId];
+    if (!o || o.ownerId !== playerId) throw new Error('No such order.');
+    delete this.world.orders[orderId];
+    this.unindexOrder(o);
+    this.refundOrder(o, now);
+    this.report(playerId, `↩️ Order cancelled: ${o.side} ${o.qty} ${o.res} @ ${o.price}g (escrow refunded).`, now);
+  }
+
+  private expireOrders(now: number) {
+    for (const o of Object.values(this.world.orders)) {
+      if (o.expiresAt > now) continue;
+      delete this.world.orders[o.id];
+      this.unindexOrder(o);
+      this.refundOrder(o, now);
+      this.report(o.ownerId, `⌛ Market order expired: ${o.side} ${o.qty} ${o.res} @ ${o.price}g (refunded).`, now);
+    }
+  }
+
+  /** Public price signal for a city's book: best bid/ask + last trade. */
+  private marketQuotes(city: City): Partial<Record<MarketRes, MarketQuote>> | undefined {
+    const ids = this.ordersByCity.get(city.id);
+    if ((!ids || ids.size === 0) && !city.lastPrice) return undefined;
+    const out: Partial<Record<MarketRes, MarketQuote>> = {};
+    for (const res of ['food', 'wood', 'stone'] as MarketRes[]) {
+      let bid: number | null = null;
+      let ask: number | null = null;
+      if (ids) {
+        for (const id of ids) {
+          const o = this.world.orders[id];
+          if (!o || o.res !== res) continue;
+          if (o.side === 'buy') bid = bid === null ? o.price : Math.max(bid, o.price);
+          else ask = ask === null ? o.price : Math.min(ask, o.price);
+        }
+      }
+      const last = city.lastPrice?.[res] ?? null;
+      if (bid !== null || ask !== null || last !== null) out[res] = { bid, ask, last };
+    }
+    return Object.keys(out).length ? out : undefined;
+  }
+
+  /** All open orders for one player (for their me-block). */
+  ordersFor(playerId: string): OrderView[] {
+    const out: OrderView[] = [];
+    for (const o of Object.values(this.world.orders)) {
+      if (o.ownerId !== playerId) continue;
+      out.push({
+        id: o.id,
+        cityId: o.cityId,
+        cityName: this.world.cities[o.cityId]?.name ?? '???',
+        res: o.res,
+        side: o.side,
+        qty: o.qty,
+        price: o.price,
+        placedAt: o.placedAt,
+        expiresAt: o.expiresAt,
+      });
+    }
+    return out;
+  }
+
   cityView(city: City): CityView {
     const owner = this.world.players[city.ownerId];
+    const market = this.marketQuotes(city);
     return {
       id: city.id,
       name: city.name,
@@ -2343,6 +2602,7 @@ export class Game {
       ...(owner?.allianceId && this.world.alliances[owner.allianceId]
         ? { tag: this.world.alliances[owner.allianceId].tag }
         : {}),
+      ...(market ? { market } : {}),
     };
   }
 
@@ -2632,6 +2892,21 @@ export class Game {
       if (wanted.has(p.toId)) push(inBy, p.toId, p);
       if (wanted.has(p.fromId)) push(outBy, p.fromId, p);
     }
+    const ordersBy = new Map<string, OrderView[]>();
+    for (const o of Object.values(this.world.orders)) {
+      if (!wanted.has(o.ownerId)) continue;
+      push(ordersBy, o.ownerId, {
+        id: o.id,
+        cityId: o.cityId,
+        cityName: this.world.cities[o.cityId]?.name ?? '???',
+        res: o.res,
+        side: o.side,
+        qty: o.qty,
+        price: o.price,
+        placedAt: o.placedAt,
+        expiresAt: o.expiresAt,
+      });
+    }
 
     const out = new Map<string, MeBlockShape>();
     for (const pid of wanted) {
@@ -2653,6 +2928,7 @@ export class Game {
           : { relations: [], incoming: [], outgoing: [], oathbreakerUntil: 0 },
         alliance: player ? this.allianceView(player) : null,
         chat: this.chatFor(player),
+        orders: ordersBy.get(pid) ?? [],
         reports: player ? [...player.reports].reverse() : [],
       });
     }
@@ -2672,5 +2948,6 @@ export interface MeBlockShape {
   diplo: DiploView;
   alliance: AllianceView | null;
   chat: ChatMsgView[];
+  orders: OrderView[];
   reports: Report[];
 }

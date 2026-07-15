@@ -1214,6 +1214,33 @@ function renderSidebar() {
     }
   }
 
+  // ---- Market: local order book for this city ----
+  {
+    const q = city.market ?? {};
+    const fmt = (v: number | null | undefined) => (v == null ? '—' : `${v}g`);
+    html += `<h3>📈 Market</h3>
+      <div class="sub dim">Local prices (last · bid · ask). Sells escrow goods; buys escrow gold. Goods arrive by caravan.</div>`;
+    for (const res of ['food', 'wood', 'stone'] as const) {
+      const mq = q[res];
+      html += `<div class="row"><div class="info"><div class="name">${res}</div>
+        <div class="sub">${fmt(mq?.last)} · bid ${fmt(mq?.bid)} · ask ${fmt(mq?.ask)}</div></div></div>`;
+    }
+    html += `<div class="row">
+      <select data-key="mkt-res"><option>food</option><option>wood</option><option>stone</option></select>
+      <select data-key="mkt-side"><option value="sell">sell</option><option value="buy">buy</option></select>
+      <input data-key="mkt-qty" type="number" min="1" value="50" style="width:4.5em" title="Quantity" />
+      <input data-key="mkt-price" type="number" min="0.01" step="0.01" value="1" style="width:4.5em" title="Gold per unit" />
+      <button data-mkt-post>Post</button>
+    </div>`;
+    const orders = state?.me.orders ?? [];
+    for (const o of orders) {
+      html += `<div class="row"><div class="info">
+        <div class="name">${o.side} ${o.qty} ${o.res} @ ${o.price}g</div>
+        <div class="sub">${escapeHtml(o.cityName)}</div></div>
+        <button class="danger" data-mkt-cancel="${o.id}">✗</button></div>`;
+    }
+  }
+
   html += `<h3>How to play</h3>
     <div class="sub dim">Claim nodes → caravans haul goods home → raid enemy caravans and capture outposts. Ship resources between your cities (or send tribute to others by clicking their city). Click an enemy city for diplomacy: demand tribute, offer truces. Roads speed shipments. Armies can't cross the sea without War Galleys.</div>`;
 
@@ -1260,6 +1287,23 @@ function renderSidebar() {
   }
   const alLeave = sidebar.querySelector<HTMLButtonElement>('[data-al-leave]');
   if (alLeave) alLeave.onclick = () => net.send({ type: 'allianceLeave' });
+  const mktPost = sidebar.querySelector<HTMLButtonElement>('[data-mkt-post]');
+  if (mktPost) {
+    mktPost.onclick = () => {
+      const val = (k: string) => sidebar.querySelector<HTMLInputElement>(`[data-key="${k}"]`)!.value;
+      net.send({
+        type: 'marketOrder',
+        cityId: city.id,
+        res: val('mkt-res') as 'food' | 'wood' | 'stone',
+        side: val('mkt-side') as 'buy' | 'sell',
+        qty: Number(val('mkt-qty')),
+        price: Number(val('mkt-price')),
+      });
+    };
+  }
+  sidebar.querySelectorAll<HTMLButtonElement>('[data-mkt-cancel]').forEach((btn) => {
+    btn.onclick = () => net.send({ type: 'marketCancel', orderId: btn.dataset.mktCancel! });
+  });
   sidebar.querySelectorAll<HTMLButtonElement>('[data-dip-accept]').forEach((btn) => {
     btn.onclick = () => net.send({ type: 'diploRespond', proposalId: btn.dataset.dipAccept!, accept: true });
   });
@@ -1703,8 +1747,8 @@ function renderMovements() {
     });
   }
 
-  const caravanLabel = { harvest: 'caravan', transfer: 'transfer', tribute: 'tribute' } as const;
-  const caravanEmoji = { harvest: '📦', transfer: '🚚', tribute: '🎁' } as const;
+  const caravanLabel = { harvest: 'caravan', transfer: 'transfer', tribute: 'tribute', trade: 'trade shipment' } as const;
+  const caravanEmoji = { harvest: '📦', transfer: '🚚', tribute: '🎁', trade: '📈' } as const;
   for (const caravan of state!.world.caravans) {
     const key = `v:${caravan.id}`;
     seen.add(key);

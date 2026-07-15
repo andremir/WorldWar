@@ -86,6 +86,38 @@ const cargoTotal = (c: { food: number; wood: number; stone: number; gold: number
   c ? c.food + c.wood + c.stone + c.gold : 0;
 
 /** 🌾 Farmer: economy first — upgrades, outposts, roads. Accepts any peace. */
+/** 📈 Market instincts shared by economic personas: sell what overflows the
+ * warehouse, bid for what's running out — priced off the local last-trade
+ * signal when one exists, else a rough build-cost anchor. One open order per
+ * resource keeps the books tidy. */
+const PRICE_ANCHOR: Record<'food' | 'wood' | 'stone', number> = { food: 0.5, wood: 0.8, stone: 1.2 };
+const round2 = (x: number) => Math.round(x * 100) / 100;
+function marketMove(obs: Observation, rng: Rng): ClientMsg | null {
+  const c = obs.me.cities[0];
+  if (!c) return null;
+  const myOrders = obs.me.orders ?? [];
+  if (myOrders.length >= 4) return null;
+  for (const res of ['food', 'wood', 'stone'] as const) {
+    if (myOrders.some((o) => o.res === res)) continue;
+    const stock = c.resources[res];
+    const cap = c.storageCap;
+    const anchor = c.market?.[res]?.last ?? PRICE_ANCHOR[res];
+    if (stock > cap * 0.7) {
+      const qty = Math.floor(stock * 0.3);
+      if (qty >= 20) {
+        return { type: 'marketOrder', cityId: c.id, res, side: 'sell', qty, price: round2(anchor * (1 + 0.1 * rng())) };
+      }
+    } else if (stock < cap * 0.15 && c.resources.gold > 150) {
+      const price = round2(anchor * (1 + 0.15 * rng()));
+      const qty = Math.floor(Math.min((c.resources.gold * 0.3) / price, cap * 0.2));
+      if (qty >= 20) {
+        return { type: 'marketOrder', cityId: c.id, res, side: 'buy', qty, price };
+      }
+    }
+  }
+  return null;
+}
+
 export const farmer: Persona = (obs, rng, mem) => {
   if (!obs.me.cities.length) return foundSomewhere(obs, rng, `${obs.me.name}burg`);
   const diplo = respondProposals(obs, (p) => p.kind !== 'tribute' || cargoTotal(p.cargo) <= 60);
@@ -105,6 +137,11 @@ export const farmer: Persona = (obs, rng, mem) => {
   if (owned && rng() < 0.3 && !(mem.roadTried === owned.id)) {
     mem.roadTried = owned.id;
     return { type: 'road', nodeId: owned.id };
+  }
+  // Farmers sell what the warehouse can't hold.
+  if (rng() < 0.4) {
+    const mkt = marketMove(obs, rng);
+    if (mkt) return mkt;
   }
   return null;
 };
@@ -130,6 +167,11 @@ export const trader: Persona = (obs, rng, mem) => {
       toCityId: obs.me.cities[1].id,
       cargo: { food: 40, wood: 20 },
     };
+  }
+  // Traders live on the books: post both sides eagerly.
+  if (rng() < 0.65) {
+    const mkt = marketMove(obs, rng);
+    if (mkt) return mkt;
   }
   return farmer(obs, rng, mem);
 };

@@ -565,6 +565,43 @@ send(alice2, { type: 'routeCancel', routeId: tribRoute.id });
 await waitFor(bob, (s) => s.me.reports.some((r) => r.text.includes('stopped paying tribute')), 'bob told of defiance');
 check(true, 'payer can defy — demander is notified');
 
+// ---- City markets: order books, matching, settlement, cancel ----
+// Bob (Valencia) posts a resting ask; Alice (Madrid) crosses it with a higher
+// bid — trade executes at the MAKER's price, goods travel by real caravan.
+send(bob, { type: 'marketOrder', cityId: capId(bob), res: 'food', side: 'sell', qty: 50, price: 1 });
+await waitFor(bob, (s) => (s.me.orders ?? []).some((o) => o.res === 'food' && o.side === 'sell'), 'bob ask rests on the book');
+check(true, 'sell order posted (goods escrowed)');
+await waitFor(alice2, (s) => s.world.cities.some((c) => c.id === capId(bob) && c.market?.food?.ask === 1), 'alice sees valencia ask');
+check(true, 'price signal (ask) visible to other players in city views');
+
+send(alice2, { type: 'marketOrder', cityId: aliceMadrid.id, res: 'food', side: 'buy', qty: 50, price: 1.5 });
+await waitFor(bob, (s) => s.me.reports.some((r) => r.text.includes('Sold 50 food @ 1g')), 'bob paid at his ask');
+check(true, 'trade executed at maker price (taker crossed at 1.5, paid 1)');
+await waitFor(alice2, (s) => s.me.reports.some((r) => r.text.includes('Bought 50 food @ 1g')), 'alice told of purchase');
+await waitFor(bob, (s) => (s.me.orders ?? []).every((o) => !(o.res === 'food' && o.side === 'sell')), 'filled ask left the book');
+check(true, 'fully filled order removed from the book');
+await waitFor(alice2, (s) => s.me.reports.some((r) => r.text.includes('Market goods (50) delivered')), 'goods caravan arrived', 60000);
+check(true, 'goods settled by caravan to the buyer city');
+await waitFor(alice2, (s) => s.world.cities.some((c) => c.id === aliceMadrid.id && c.market?.food?.last === 1), 'last price stamped');
+check(true, 'last-trade price published on both cities');
+
+// Resting bid + cancel refunds escrow.
+send(alice2, { type: 'marketOrder', cityId: aliceMadrid.id, res: 'wood', side: 'buy', qty: 30, price: 0.05 });
+await waitFor(alice2, (s) => (s.me.orders ?? []).some((o) => o.res === 'wood' && o.side === 'buy'), 'lowball bid rests');
+const woodBid = alice2.state.me.orders.find((o) => o.res === 'wood');
+send(alice2, { type: 'marketCancel', orderId: woodBid.id });
+await waitFor(alice2, (s) => (s.me.orders ?? []).every((o) => o.id !== woodBid.id), 'cancelled order gone');
+await waitFor(alice2, (s) => s.me.reports.some((r) => r.text.includes('Order cancelled')), 'cancel refund reported');
+check(true, 'cancel returns the escrow');
+
+// Guardrails: cannot sell from someone else's city, cannot post absurd prices.
+send(alice2, { type: 'marketOrder', cityId: capId(bob), res: 'food', side: 'sell', qty: 10, price: 1 });
+await sleep(400);
+check(alice2.errors.some((e) => e.includes('city you own')), 'cannot post orders from a foreign city');
+send(alice2, { type: 'marketOrder', cityId: aliceMadrid.id, res: 'food', side: 'sell', qty: 10, price: 500 });
+await sleep(400);
+check(alice2.errors.some((e) => e.includes('Price must be')), 'price bounds enforced');
+
 // ---- Admin usage stats (server must run with ADMIN_EMAILS=admin@test.com) ----
 send(alice2, { type: 'adminStats' });
 await sleep(500);

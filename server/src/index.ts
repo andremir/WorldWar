@@ -97,6 +97,7 @@ function migrateWorld(world: World, file: string): World {
       world.proposals ??= {};
       world.alliances ??= {};
       world.chat ??= [];
+      world.orders ??= {};
       // Pre-diplomacy supply routes are plain transfers.
       for (const r of Object.values(world.supplyRoutes)) {
         (r as { kind?: string }).kind ??= 'transfer';
@@ -255,6 +256,10 @@ function applyAction(playerId: string, msg: ClientMsg, now: number, routeHint?: 
     game.createSupplyRoute(player, String(msg.fromCityId), String(msg.toCityId), msg.cargo ?? {}, now);
   } else if (msg.type === 'routeCancel') {
     game.cancelSupplyRoute(player, String(msg.routeId));
+  } else if (msg.type === 'marketOrder') {
+    game.placeOrder(player.id, String(msg.cityId), msg.res, msg.side, Number(msg.qty), Number(msg.price), now);
+  } else if (msg.type === 'marketCancel') {
+    game.cancelOrder(player.id, String(msg.orderId), now);
   } else if (msg.type === 'diplo') {
     game.diploPropose(player, String(msg.toPlayerId), msg.kind, msg.cargo, msg.durationHrs, now);
   } else if (msg.type === 'diploRespond') {

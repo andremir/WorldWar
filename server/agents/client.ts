@@ -226,6 +226,7 @@ export class AgentClient {
         diplo: { relations: [], incoming: [], outgoing: [], oathbreakerUntil: 0 },
         alliance: null,
         chat: [],
+        orders: [],
         reports: [],
       },
       world: {

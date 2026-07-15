@@ -27,7 +27,19 @@ export const MIN_CITY_DISTANCE_KM = 15;
  * Bump on ANY change to game rules/balance so research runs are comparable:
  * two results with different RULES_VERSION must never be pooled.
  */
-export const RULES_VERSION = 3;
+export const RULES_VERSION = 4;
+
+// ---- city markets (rules v4) ----
+/** Orders match only between cities within this straight-line range — local
+ * scarcity means local prices; arbitrage requires physically moving goods. */
+export const MARKET_RANGE_KM = 800;
+/** Unfilled orders expire after this many game-hours (escrow refunded). */
+export const MARKET_ORDER_TTL_H = 24;
+/** Per-player cap on open orders (spam guard). */
+export const MARKET_MAX_OPEN_ORDERS = 12;
+/** Price bounds per unit of any resource, in gold. */
+export const MARKET_MIN_PRICE = 0.01;
+export const MARKET_MAX_PRICE = 100;
 
 /** Max cities one player may hold: a capital plus up to 20 colonies. */
 export const MAX_CITIES = 21;

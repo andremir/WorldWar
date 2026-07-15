@@ -55,6 +55,30 @@ export interface PathPoint {
 
 // ---- Views sent to clients ----
 
+/** Tradeable resources — gold is the currency, so it has no book. */
+export type MarketRes = 'food' | 'wood' | 'stone';
+export const MARKET_RES: MarketRes[] = ['food', 'wood', 'stone'];
+
+/** A city book's public price signal: best bid/ask on its book + last trade. */
+export interface MarketQuote {
+  bid: number | null;
+  ask: number | null;
+  last: number | null;
+}
+
+export interface OrderView {
+  id: string;
+  cityId: string;
+  cityName: string;
+  res: MarketRes;
+  side: 'buy' | 'sell';
+  /** Remaining (unfilled) quantity. */
+  qty: number;
+  price: number;
+  placedAt: number;
+  expiresAt: number;
+}
+
 export interface CityView {
   id: string;
   name: string;
@@ -68,6 +92,8 @@ export interface CityView {
   oathbreaker?: boolean;
   /** Owner's alliance tag. */
   tag?: string;
+  /** Local market quotes, present when this city's book has orders or trades. */
+  market?: Partial<Record<MarketRes, MarketQuote>>;
 }
 
 export interface UpgradeInfo {
@@ -149,7 +175,7 @@ export interface CaravanView {
   id: string;
   ownerId: string;
   ownerName: string;
-  kind: 'harvest' | 'transfer' | 'tribute';
+  kind: 'harvest' | 'transfer' | 'tribute' | 'trade';
   nodeId?: string;
   path: PathPoint[];
   departAt: number;
@@ -326,6 +352,8 @@ export interface StateMsg {
     alliance: AllianceView | null;
     /** Recent chat visible to you (global + your alliance). */
     chat: ChatMsgView[];
+    /** Your open market orders across all your cities. */
+    orders: OrderView[];
     reports: Report[];
   };
   world: {
@@ -456,6 +484,11 @@ type ClientMsgBody =
   // Standing supply route: auto-ships `cargo` between your cities whenever the source has it.
   | { type: 'routeCreate'; fromCityId: string; toCityId: string; cargo: Partial<Resources> }
   | { type: 'routeCancel'; routeId: string }
+  // Market: post a limit order on your city's local book. Selling escrows the
+  // goods; buying escrows the gold. Matches settle gold instantly and ship
+  // goods by real (raidable) caravan from seller city to buyer city.
+  | { type: 'marketOrder'; cityId: string; res: MarketRes; side: 'buy' | 'sell'; qty: number; price: number }
+  | { type: 'marketCancel'; orderId: string }
   // Diplomacy: demand tribute (cargo per shipment, for durationHrs), offer a
   // truce (durationHrs), or offer permanent peace. The target gets a proposal.
   | { type: 'diplo'; toPlayerId: string; kind: DiploKind; cargo?: Partial<Resources>; durationHrs?: number }
