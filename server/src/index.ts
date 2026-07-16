@@ -178,7 +178,21 @@ try {
   console.error('Save worker failed to start, using sync saves:', err);
 }
 
+/** Fold the live receipt table into the world before any snapshot, so
+ * idempotency survives snapshot rotation and restarts (WAL replay only
+ * covers entries newer than the snapshot). Pending entries are excluded —
+ * an unfinished action must re-execute, not replay a phantom outcome. */
+function syncReceipts(world: World) {
+  const out: Record<string, { ok: boolean; e?: string }> = {};
+  for (const [k, v] of actDedup) {
+    if (v.pending) continue;
+    out[k] = { ok: v.ok, ...(v.error ? { e: v.error } : {}) };
+  }
+  world.receipts = out;
+}
+
 function saveWorld(world: World) {
+  syncReceipts(world);
   if (saveInFlight) return;
   if (!saveWorker) return saveWorldSync(world);
   saveInFlight = true;
@@ -186,6 +200,7 @@ function saveWorld(world: World) {
 }
 
 function saveWorldSync(world: World) {
+  syncReceipts(world);
   const tmp = SAVE_FILE + '.tmp';
   writeFileSync(tmp, JSON.stringify(world));
   if (existsSync(SAVE_FILE)) renameSync(SAVE_FILE, SAVE_FILE + '.bak');
@@ -208,6 +223,11 @@ const pathPool = new PathPool(PATH_WORKERS);
 // Bounded (playerId|aid) → outcome table so retried action ids are idempotent;
 // insertion-order eviction. Declared before WAL recovery, which seeds it.
 const actDedup = new Map<string, { ok: boolean; error?: string; pending?: boolean }>();
+// Seed from the snapshot: receipts folded into world.json survive restarts
+// (WAL replay below re-adds anything newer than the snapshot).
+for (const [k, v] of Object.entries(game.world.receipts ?? {})) {
+  actDedup.set(k, { ok: v.ok, ...(v.e ? { error: v.e } : {}) });
+}
 function rememberAct(key: string, result: { ok: boolean; error?: string }) {
   actDedup.set(key, result);
   if (actDedup.size > 20_000) {
@@ -367,7 +387,14 @@ const wal = new Wal(process.env.WAL_FILE ?? join(DATA_DIR, 'wal.log'));
       }
       replayed++;
     } catch (err) {
-      console.warn(`WAL replay: entry ${e.q} skipped (${err instanceof Error ? err.message : err})`);
+      // A replay exception means recovered history diverges from what was
+      // acknowledged — running on would silently fork the world.
+      const msg = `WAL replay: entry ${e.q} failed (${err instanceof Error ? err.message : err})`;
+      if (process.env.WAL_ALLOW_CORRUPT !== '1') {
+        console.error(`[FATAL] ${msg} — refusing to continue (WAL_ALLOW_CORRUPT=1 overrides).`);
+        process.exit(1);
+      }
+      console.warn(`${msg} (skipped under WAL_ALLOW_CORRUPT=1)`);
     }
     game.world.walSeq = Math.max(game.world.walSeq, e.q);
   }

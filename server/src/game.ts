@@ -382,6 +382,10 @@ export interface World {
   supplyRoutes: Record<string, SupplyRoute>;
   /** Open market orders by id (books are per posting city). */
   orders: Record<string, MarketOrder>;
+  /** Recent action receipts `${playerId}|${aid}` → outcome, persisted so
+   * idempotency survives snapshot folding + restart. Bounded (20k, insertion
+   * order) — the documented retention window for safe retries. */
+  receipts?: Record<string, { ok: boolean; e?: string }>;
   /** Pair relations (truces, tribute obligations), keyed by sorted "a|b". */
   diplo: Record<string, PairRelation>;
   /** Alliances by id. */

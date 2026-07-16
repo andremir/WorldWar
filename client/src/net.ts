@@ -22,7 +22,9 @@ export class Net {
     this.ws.onopen = () => {
       this.reconnectDelay = 500;
       this.onOpen();
-      for (const msg of this.queue.splice(0)) this.send(msg);
+      // Queued messages already carry their action id — raw send, or they'd
+      // be stamped a SECOND id and apply twice after reconnect.
+      for (const msg of this.queue.splice(0)) this.sendRaw(msg);
     };
     this.ws.onmessage = (ev) => {
       try {
@@ -55,7 +57,12 @@ export class Net {
     // Every mutation carries an action id: the server dedups retries, and the
     // ack (ok or error) correlates exactly — same contract the agents use.
     const MUTATIONS_EXEMPT = new Set(['auth', 'view', 'leaderboard', 'adminStats']);
-    const out = MUTATIONS_EXEMPT.has(msg.type) ? msg : { ...msg, aid: `w${this.aidScope}-${++this.aidSeq}` };
+    const out = MUTATIONS_EXEMPT.has(msg.type) || msg.aid ? msg : { ...msg, aid: `w${this.aidScope}-${++this.aidSeq}` };
+    this.sendRaw(out);
+  }
+
+  /** Send without (re)stamping an id — for already-stamped/queued messages. */
+  private sendRaw(out: ClientMsg) {
     if (out.aid) this.unacked.set(out.aid, out);
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(out));

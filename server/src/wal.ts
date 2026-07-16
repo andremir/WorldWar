@@ -109,35 +109,52 @@ export class Wal {
     const allow = process.env.WAL_ALLOW_CORRUPT === '1';
     const out: WalEntry[] = [];
     const files = [this.prevFile, this.file].filter((f) => existsSync(f));
-    for (let fi = 0; fi < files.length; fi++) {
-      const lines = readFileSync(files[fi], 'utf8').split('\n');
-      for (let li = 0; li < lines.length; li++) {
-        if (!lines[li].trim()) continue;
-        try {
-          const e = JSON.parse(lines[li]) as WalEntry;
-          if (e.q > afterSeq) out.push(e);
-        } catch {
-          const isFinalLine = fi === files.length - 1 && lines.slice(li + 1).every((l) => !l.trim());
-          if (isFinalLine) continue; // torn tail from a crash — expected
-          const msg = `WAL corruption: malformed interior record at ${files[fi]}:${li + 1}`;
-          if (!allow) {
-            console.error(`[FATAL] ${msg} — refusing to recover (WAL_ALLOW_CORRUPT=1 overrides).`);
-            process.exit(1);
-          }
-          console.warn(`${msg} (skipped under WAL_ALLOW_CORRUPT=1)`);
-        }
-      }
-    }
-    out.sort((a, b) => a.q - b.q);
-    // Sequence continuity: a gap means entries were lost between snapshots.
-    for (let i = 1; i < out.length; i++) {
-      if (out[i].q === out[i - 1].q + 1 || out[i].q === out[i - 1].q) continue;
-      const msg = `WAL gap: seq ${out[i - 1].q} → ${out[i].q}`;
+    const die = (msg: string) => {
       if (!allow) {
         console.error(`[FATAL] ${msg} — refusing to recover (WAL_ALLOW_CORRUPT=1 overrides).`);
         process.exit(1);
       }
       console.warn(`${msg} (continuing under WAL_ALLOW_CORRUPT=1)`);
+    };
+    for (let fi = 0; fi < files.length; fi++) {
+      const lines = readFileSync(files[fi], 'utf8').split('\n');
+      for (let li = 0; li < lines.length; li++) {
+        if (!lines[li].trim()) continue;
+        let e: WalEntry | null = null;
+        try {
+          e = JSON.parse(lines[li]) as WalEntry;
+        } catch {
+          const isFinalLine = fi === files.length - 1 && lines.slice(li + 1).every((l) => !l.trim());
+          if (isFinalLine) continue; // torn tail from a crash — expected
+          die(`WAL corruption: malformed interior record at ${files[fi]}:${li + 1}`);
+          continue;
+        }
+        // Structural validation: a parseable line is not necessarily an entry.
+        if (
+          typeof e.q !== 'number' ||
+          !Number.isFinite(e.q) ||
+          typeof e.t !== 'number' ||
+          (e.k !== 'act' && e.k !== 'newp')
+        ) {
+          die(`WAL corruption: invalid entry shape at ${files[fi]}:${li + 1}`);
+          continue;
+        }
+        if (e.q > afterSeq) out.push(e);
+      }
+    }
+    out.sort((a, b) => a.q - b.q);
+    // Continuity: the recovered run must be UNIQUE and CONTIGUOUS, starting
+    // right after the snapshot — anything else means lost or forked history.
+    if (out.length && out[0].q !== afterSeq + 1) {
+      die(`WAL gap: snapshot ends at seq ${afterSeq}, journal resumes at ${out[0].q}`);
+    }
+    for (let i = 1; i < out.length; i++) {
+      if (out[i].q === out[i - 1].q + 1) continue;
+      die(
+        out[i].q === out[i - 1].q
+          ? `WAL corruption: duplicate seq ${out[i].q}`
+          : `WAL gap: seq ${out[i - 1].q} → ${out[i].q}`,
+      );
     }
     return out;
   }

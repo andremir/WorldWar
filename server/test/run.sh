@@ -44,6 +44,11 @@ wait_ws "$PORT" || { echo "server never became WS-ready"; exit 1; }
 FAIL=0
 WW_URL=ws://localhost:$PORT WW_STATS_URL=http://localhost:$((PORT + 1))/stats node test/e2e.mjs || FAIL=1
 
+# Self-contained suites (spawn their own servers)
+node test/integrity.mjs || FAIL=1
+node test/wal.mjs || FAIL=1
+npx tsx test/routing.ts || FAIL=1
+
 # marches needs its own fresh world (empty Madrid/Beijing spots) — and its
 # own port, so a lingering socket from server #1 can never bite.
 kill -9 "$SERVER_PID" 2>/dev/null; sleep 1
