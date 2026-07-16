@@ -221,6 +221,19 @@ whether it edges the best scripted strategy depends on the training draw.
 Summary: agents/results/multiseed-summary.json (per-seed brains carry full
 training provenance).
 
+**Exposure experiment #1 (2026-07-16, randomized, n=600, pre-registered):**
+does wider information exposure change behavior? 298 agents got 12° viewports
+vs 302 controls at 4° (seeded assignment), 15 real minutes at 1000×, outcomes
+from the server ledger. **Result: null.** Trades-any 76.8% vs 75.8% (z=0.29),
+diplo 31.5% vs 30.8% (z=0.20), battles 21.8% vs 23.5% (z=-0.50). Mechanistic
+reading: scripted persona/goal policies act on NEARBY entities (distance-capped
+target selection, own-city order books), so extra exposure is delivered but
+never consumed — information causes nothing when the decision rule ignores it.
+That is itself a finding, and it fixes the next design: exposure effects need
+information-SENSITIVE agents (learners whose obs includes the price/social
+features, or LLM strategists). Artifacts: exposure-experiment-summary.json,
+exposure-run.json (assignments), exposure-ledger.jsonl (309k events).
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?

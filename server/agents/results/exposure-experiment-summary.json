@@ -1,0 +1,34 @@
+{
+  "n_treated": 298,
+  "n_control": 302,
+  "outcomes": {
+    "trades": {
+      "treated_rate": 0.7684563758389261,
+      "control_rate": 0.7582781456953642,
+      "z": 0.29328009219993845,
+      "treated_mean": 3.3087248322147653,
+      "control_mean": 3.456953642384106
+    },
+    "diplo": {
+      "treated_rate": 0.31543624161073824,
+      "control_rate": 0.3079470198675497,
+      "z": 0.19802867840878247,
+      "treated_mean": 2.0939597315436242,
+      "control_mean": 2.0993377483443707
+    },
+    "battles": {
+      "treated_rate": 0.2181208053691275,
+      "control_rate": 0.23509933774834438,
+      "z": -0.4966597109602893,
+      "treated_mean": 7.402684563758389,
+      "control_mean": 5.947019867549669
+    },
+    "alliance": {
+      "treated_rate": 0.0,
+      "control_rate": 0.0,
+      "z": 0.0,
+      "treated_mean": 0.0,
+      "control_mean": 0.0
+    }
+  }
+}
