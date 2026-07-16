@@ -332,6 +332,71 @@ export const MACROS: Macro[] = [
       return p ? { type: 'diploRespond', proposalId: p.id, accept: false } : null;
     },
   },
+  // ---- social + market macros: learners can now play the network game ----
+  {
+    name: 'market_sell_surplus',
+    apply(obs) {
+      const c = capital(obs);
+      if (!c || (obs.me.orders ?? []).length >= 4) return null;
+      for (const res of ['food', 'wood', 'stone'] as const) {
+        if ((obs.me.orders ?? []).some((o) => o.res === res)) continue;
+        if (c.resources[res] > c.storageCap * 0.6) {
+          const qty = Math.floor(c.resources[res] * 0.3);
+          const anchor = c.market?.[res]?.last ?? { food: 0.5, wood: 0.8, stone: 1.2 }[res];
+          if (qty >= 20) return { type: 'marketOrder', cityId: c.id, res, side: 'sell', qty, price: Math.round(anchor * 105) / 100 };
+        }
+      }
+      return null;
+    },
+  },
+  {
+    name: 'market_buy_deficit',
+    apply(obs) {
+      const c = capital(obs);
+      if (!c || (obs.me.orders ?? []).length >= 4 || c.resources.gold < 150) return null;
+      for (const res of ['food', 'wood', 'stone'] as const) {
+        if ((obs.me.orders ?? []).some((o) => o.res === res)) continue;
+        if (c.resources[res] < c.storageCap * 0.15) {
+          const anchor = c.market?.[res]?.last ?? { food: 0.5, wood: 0.8, stone: 1.2 }[res];
+          const price = Math.round(anchor * 115) / 100;
+          const qty = Math.floor(Math.min((c.resources.gold * 0.3) / price, c.storageCap * 0.2));
+          if (qty >= 20) return { type: 'marketOrder', cityId: c.id, res, side: 'buy', qty, price };
+        }
+      }
+      return null;
+    },
+  },
+  {
+    name: 'recruit_allies',
+    apply(obs, rng, mem) {
+      // Found an alliance, then broadcast its id in global chat — recruitment
+      // travels through the communication network (measurable diffusion).
+      if (!obs.me.cities.length) return null;
+      if (!obs.me.alliance) {
+        const tag = `A${Math.floor(rng() * 900 + 100)}`;
+        return { type: 'allianceCreate', name: `${obs.me.name} Pact`, tag };
+      }
+      if (obs.me.alliance.leaderId === obs.playerId && obs.me.alliance.members.length < 20 && mem.lastRecruitAt !== obs.now) {
+        mem.lastRecruitAt = obs.now;
+        return { type: 'chat', text: `JOIN ${obs.me.alliance.id} [${obs.me.alliance.tag}] — allies wanted`, scope: 'global' };
+      }
+      return null;
+    },
+  },
+  {
+    name: 'join_hailed_alliance',
+    apply(obs) {
+      // Act on recruitment heard in chat: information exposure → adoption.
+      if (obs.me.alliance || !obs.me.cities.length) return null;
+      for (let i = (obs.me.chat ?? []).length - 1; i >= 0; i--) {
+        const m = obs.me.chat[i];
+        if (m.fromId === obs.playerId) continue;
+        const hit = /JOIN (al\d+)/.exec(m.text);
+        if (hit) return { type: 'allianceJoin', allianceId: hit[1] };
+      }
+      return null;
+    },
+  },
 ];
 
 export const N_MACROS = MACROS.length;
@@ -393,10 +458,16 @@ export function encodeObs(obs: Observation): number[] {
     cap
       ? clamp(obs.world.armies.filter((a) => a.ownerId !== obs.playerId && km(cap.lat, cap.lng, a.path[a.path.length - 1]?.lat ?? 0, a.path[a.path.length - 1]?.lng ?? 0) < 400).length / 5)
       : 0, // incoming threat: enemy armies heading somewhere near my capital
+    // ---- market + social features (obs v2, dims 32-36) ----
+    Math.min(1, (cap?.market?.food?.last ?? 0) / 2), // local food price signal
+    Math.min(1, (cap?.market?.wood?.last ?? 0) / 2), // local wood price signal
+    Math.min(1, (cap?.market?.stone?.last ?? 0) / 2), // local stone price signal
+    obs.me.alliance ? 1 : 0, // in an alliance
+    Math.min(1, (obs.me.alliance?.members.length ?? 0) / 20), // alliance size
   ];
 }
 
-export const OBS_DIM = 32;
+export const OBS_DIM = 37;
 
 /**
  * Legal-action mask: mask[i] is true when MACROS[i] would produce an action

@@ -44,12 +44,14 @@ class QNet(nn.Module):
         return self.l2(torch.relu(self.l1(x)))
 
 
-def export_json(net, path):
-    """Arena-compatible export: q = b2 + w2 @ relu(b1 + w1 @ x)."""
+def export_json(net, path, provenance=None):
+    """Arena-compatible export: q = b2 + w2 @ relu(b1 + w1 @ x).
+    Includes training provenance so a brain is a citable artifact."""
     state = {k: v.detach().numpy() for k, v in net.state_dict().items()}
     out = {
         "w1": state["l1.weight"].tolist(), "b1": state["l1.bias"].tolist(),
         "w2": state["l2.weight"].tolist(), "b2": state["l2.bias"].tolist(),
+        **({"provenance": provenance} if provenance else {}),
     }
     with open(path, "w") as f:
         json.dump(out, f)
@@ -62,7 +64,7 @@ def masked_argmax(q, mask):
     return int(q.argmax())
 
 
-def run(episodes, steps, eval_episodes, seed=7):
+def run(episodes, steps, eval_episodes, seed=7, out_path=None):
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     env = WorldWarEnv(steps=steps)
     obs, info = env.reset()
@@ -154,10 +156,14 @@ def run(episodes, steps, eval_episodes, seed=7):
         mlflow.log_metrics({"eval_dqn": float(np.mean(greedy)), "eval_random": float(np.mean(rand))})
         mlflow.end_run()
 
-    out = os.path.join(os.path.dirname(__file__), "..", "results", "dqn.json")
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    export_json(net, out)
-    print(f"exported → {os.path.abspath(out)}  (arena: --brain agents/results/dqn.json)")
+    out = out_path or os.path.join(os.path.dirname(__file__), "..", "results", "dqn.json")
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    export_json(net, out, provenance={
+        "seed": seed, "episodes": episodes, "steps": steps, "hidden": HIDDEN,
+        "gamma": gamma, "eval_dqn": float(np.mean(greedy)), "eval_random": float(np.mean(rand)),
+        "obs_dim": obs_dim, "n_actions": n_actions,
+    })
+    print(f"exported → {os.path.abspath(out)}  (arena: --brain {out})")
     env.close()
 
 
@@ -166,5 +172,7 @@ if __name__ == "__main__":
     p.add_argument("--episodes", type=int, default=25)
     p.add_argument("--steps", type=int, default=60)
     p.add_argument("--eval", type=int, default=3)
+    p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--out", type=str, default=None, help="export path (default results/dqn.json)")
     args = p.parse_args()
-    run(args.episodes, args.steps, args.eval)
+    run(args.episodes, args.steps, args.eval, seed=args.seed, out_path=args.out)

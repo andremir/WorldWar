@@ -246,6 +246,13 @@ export class WorldWarEnv {
           c.act({ type: 'found', lat: SPAWNS[i % SPAWNS.length][0], lng: SPAWNS[i % SPAWNS.length][1], cityName: `Env${i} City` }),
         ),
       );
+      // Realistic information sets: each agent sees a REGION around its
+      // capital, not the whole world (a null viewport = omniscience, which
+      // makes exposure graphs trivially complete — review finding).
+      this.clients.forEach((c, i) => {
+        const [lat, lng] = SPAWNS[i % SPAWNS.length];
+        c.setView(lat - 6, lng - 8, lat + 6, lng + 8);
+      });
       if (this.logical) {
         // Publish the founded world so first observations are complete.
         await this.advance(0);

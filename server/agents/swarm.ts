@@ -34,6 +34,14 @@ const MODE = arg('mode', 'mixed');
 /** Distinct uid namespace per generator process, so several swarm processes
  * (e.g. sharded across cores/machines) never collide on player identities. */
 const UID_PREFIX = arg('uidPrefix', 'swarm');
+// Randomized information-exposure intervention: --treat viewport:0.5 assigns
+// each agent (seeded, reproducible) to treatment with the given probability.
+// Treated agents see a WIDE region (12°), controls a narrow one (4°) — the
+// exposure ledger then lets analysis compare adoption/trade/alliance rates
+// between arms. Assignment is stamped into the results JSON and MLflow.
+const TREAT = arg('treat', ''); // e.g. "viewport:0.5"
+const TREAT_P = TREAT.startsWith('viewport:') ? Number(TREAT.split(':')[1]) : 0;
+const treatments: { uid: string; playerId: string | null; treated: boolean }[] = [];
 /** Agent decision cadence in GAME-MINUTES (logical time). Two runs at
  * different server speeds then expose agents to the SAME number of decisions
  * per game-day — the research-validity fix for wall-clock cadence. */
@@ -50,6 +58,7 @@ const mulberry = (seed: number) => () => {
   t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 };
+const treatRng = mulberry(0x7e47); // reproducible treatment assignment
 
 interface AgentHandle {
   client: AgentClient;
@@ -59,6 +68,8 @@ interface AgentHandle {
   mem: Memory;
   /** Completed goals (the ladder assigns a new one after each). */
   history: { kind: string; label: string; assignedAt: number; completedAt: number }[];
+  /** Exposure-intervention arm (wide viewport when true). */
+  treated?: boolean;
 }
 
 const rtts: number[] = [];
@@ -77,8 +88,10 @@ async function spawnAgent(i: number) {
   const gs: GoalState | null = goalDriven
     ? { goal: assignGoal(rng), assignedAt: Date.now(), completedAt: null, opportunist: rng() < 0.5 }
     : null;
+  const treated = TREAT_P > 0 && treatRng() < TREAT_P;
   const client = await AgentClient.connect(URL, `${UID_PREFIX}${i}`, `Bot${i}`);
-  const handle: AgentHandle = { client, stop: false, gs, mem, history: [] };
+  const handle: AgentHandle = { client, stop: false, gs, mem, history: [], treated };
+  if (TREAT_P > 0) treatments.push({ uid: `${UID_PREFIX}${i}`, playerId: client.playerId, treated });
   agents.push(handle);
   void (async () => {
     let viewSet = false;
@@ -88,7 +101,8 @@ async function spawnAgent(i: number) {
       const obs = client.observe();
       if (!viewSet && obs.me.cities.length) {
         const c = obs.me.cities[0];
-        client.setView(c.lat - 4, c.lng - 6, c.lat + 4, c.lng + 6);
+        const r = handle.treated ? 12 : 4;
+        client.setView(c.lat - r, c.lng - r * 1.5, c.lat + r, c.lng + r * 1.5);
         viewSet = true;
       }
       let action = null;
@@ -430,7 +444,7 @@ await mlflow.endRun(runId);
 const outDir = join(dirname(fileURLToPath(import.meta.url)), 'results');
 mkdirSync(outDir, { recursive: true });
 const outFile = join(outDir, `swarm-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
-writeFileSync(outFile, JSON.stringify({ meta: META, url: URL, ramp: RAMP, stageSec: STAGE_S, mode: MODE, thinkGameMin: THINK_GAME_MIN, results }, null, 2));
+writeFileSync(outFile, JSON.stringify({ meta: META, url: URL, ramp: RAMP, stageSec: STAGE_S, mode: MODE, thinkGameMin: THINK_GAME_MIN, ...(TREAT ? { treatment: TREAT, treatments } : {}), results }, null, 2));
 console.log(`results → ${outFile}`);
 
 for (const a of agents) {
