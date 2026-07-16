@@ -4,6 +4,10 @@
 # is an anecdote; five seeds with a CI is evidence.
 set -u
 cd "$(dirname "$0")"
+# Refuse to double-launch: concurrent harnesses interleave brain writes.
+if pgrep -f train_dqn > /dev/null; then
+  echo "train_dqn already running — kill strays first (pkill -f train_dqn)"; exit 1
+fi
 SEEDS=(11 22 33 44 55)
 EPISODES="${EPISODES:-300}"
 ARENA_EPISODES="${ARENA_EPISODES:-30}"
