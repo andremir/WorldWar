@@ -143,6 +143,7 @@ and world staleness p95 ≤ 10 s.
 | Two-machine, **12 gateways** instead of 8 | PASS (rtt p95 465 ms) | FAIL (rtt p95 ~4 s) |
 | Two-machine, generator sharded 2 processes, fresh world | PASS | **PASS at 1500** (rtt p95 1.7 s), FAIL at 2000 (rtt p95 8.3 s) |
 | **+ once-per-pub entity hashing (328dc18), ethernet, 3 shards** | PASS (rtt p95 245 ms) | **PASS at 1950** (rtt p95 770 ms), marginal FAIL at 2400 (rtt p95 2.1 s vs 2 s gate) |
+| **Rules v4 (markets + market personas), Wi-Fi, 3 shards** | PASS (rtt p95 ~395 ms) | **PASS at 1950** (rtt p95 1.7 s), collapse at 2400 (70 s staleness, sessions shedding — Wi-Fi bandwidth wall, sim healthy at tick p95 46 ms; ethernet rerun needed for the true v4 2000+ number) |
 
 Findings:
 - **The ceiling is real and server-side**: ~1,000–1,500 concurrent *actively
