@@ -145,6 +145,16 @@ and world staleness p95 ≤ 10 s.
 | **+ once-per-pub entity hashing (328dc18), ethernet, 3 shards** | PASS (rtt p95 245 ms) | **PASS at 1950** (rtt p95 770 ms), marginal FAIL at 2400 (rtt p95 2.1 s vs 2 s gate) |
 | **Rules v4 (markets + market personas), Wi-Fi, 3 shards** | PASS (rtt p95 ~395 ms) | **PASS at 1950** (rtt p95 1.7 s), collapse at 2400 (70 s staleness, sessions shedding — Wi-Fi bandwidth wall, sim healthy at tick p95 46 ms; ethernet rerun needed for the true v4 2000+ number) |
 
+Measurement hygiene (learned 2026-07-15 evening): back-to-back ramps degrade
+monotonically on the same hardware even with identical code — three identical
+runs saw stage-1 p95 go 400 ms → 1.28 s while sim tick stayed ≤30 ms
+(thermal throttling after hours of sustained load, plus orphan gateway trees
+accumulating between runs). Capacity numbers are only comparable from a COLD
+machine, one run per session, all orphans killed first (`pgrep -f
+gateway.ts`). Also: dumping the full population into an empty world at once
+(no ramp stages) fails the gate on founding-stampede contention alone —
+onboarding rate matters, not just steady-state population.
+
 Findings:
 - **The ceiling is real and server-side**: ~1,000–1,500 concurrent *actively
   playing* agents per box (best run: 1,500 passed on a fresh world, 2,000
