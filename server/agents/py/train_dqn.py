@@ -159,9 +159,9 @@ def run(episodes, steps, eval_episodes, seed=7, out_path=None):
     out = out_path or os.path.join(os.path.dirname(__file__), "..", "results", "dqn.json")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     export_json(net, out, provenance={
-        "seed": seed, "episodes": episodes, "steps": steps, "hidden": HIDDEN,
-        "gamma": gamma, "eval_dqn": float(np.mean(greedy)), "eval_random": float(np.mean(rand)),
-        "obs_dim": obs_dim, "n_actions": n_actions,
+        "seed": int(seed), "episodes": int(episodes), "steps": int(steps), "hidden": int(HIDDEN),
+        "gamma": float(gamma), "eval_dqn": float(np.mean(greedy)), "eval_random": float(np.mean(rand)),
+        "obs_dim": int(obs_dim), "n_actions": int(n_actions),  # numpy ints are not JSON serializable
     })
     print(f"exported → {os.path.abspath(out)}  (arena: --brain {out})")
     env.close()
