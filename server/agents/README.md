@@ -187,6 +187,18 @@ and post-hoc "why did the betrayal cascade start" analysis all read from
 these files. Volume guide: ~1 GB/hour at 2,000 agents unsampled — gzip old
 runs.
 
+**Conserved-fitness championship (2026-07-16, net-worth scoring counts
+in-flight armies/loot/cargo/escrow):** with the evaluation bias fixed
+(previous scoring treated a dispatched army or posted order as destroyed
+wealth), the retrained DQN takes **first place — statistically tied with
+trader**: dqn 1387 (343.8 ±8.9, 14/30 wins) ≈ trader 1296 (330.1 ±13.7,
+10 wins; paired Δ13.7 ±15.1 includes 0) > goal-ladder 1032 > turtle 930 >
+farmer 835 > warlord 521. Training eval +43% over random. Note warlord's
+mean rose ~23% under fair accounting (armies in flight now count) but war
+remains last at this 40-step horizon — the qualitative conclusion held up
+under corrected measurement, with a smaller margin. Longer-horizon runs are
+the open question.
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?
