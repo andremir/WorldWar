@@ -15,7 +15,7 @@
  * observations and DELTA rewards (change in score since the last step).
  */
 import { type ChildProcess, fork } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -92,6 +92,7 @@ export class WorldWarEnv {
   walFile = '';
 
   private server: ChildProcess | null = null;
+  private episodeDir: string | null = null;
   private clients: AgentClient[] = [];
   private lastScores: number[] = [];
   private steps = 0;
@@ -141,6 +142,7 @@ export class WorldWarEnv {
     await this.close();
     this.port = this.portPinned ?? (await WorldWarEnv.freePort());
     const dir = mkdtempSync(join(tmpdir(), 'worldwar-env-'));
+    this.episodeDir = dir;
     this.worldFile = join(dir, 'world.json');
     this.walFile = join(dir, 'wal.log');
     let serverDied: string | null = null;
@@ -249,6 +251,16 @@ export class WorldWarEnv {
       srv.kill('SIGTERM');
       await new Promise((r) => setTimeout(r, 300));
       if (!srv.killed) srv.kill('SIGKILL');
+    }
+    // Throwaway worlds are throwaway: reap the episode directory (a long
+    // study leaks thousands of them otherwise).
+    if (this.episodeDir) {
+      try {
+        rmSync(this.episodeDir, { recursive: true, force: true });
+      } catch {
+        /* best effort */
+      }
+      this.episodeDir = null;
     }
   }
 }

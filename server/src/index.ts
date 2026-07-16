@@ -198,7 +198,7 @@ const pathPool = new PathPool(PATH_WORKERS);
 
 // Bounded (playerId|aid) → outcome table so retried action ids are idempotent;
 // insertion-order eviction. Declared before WAL recovery, which seeds it.
-const actDedup = new Map<string, { ok: boolean; error?: string }>();
+const actDedup = new Map<string, { ok: boolean; error?: string; pending?: boolean }>();
 function rememberAct(key: string, result: { ok: boolean; error?: string }) {
   actDedup.set(key, result);
   if (actDedup.size > 20_000) {
@@ -590,10 +590,23 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
   if (m.t === 'act') {
     // Idempotency: a retried action id returns the ORIGINAL outcome instead
     // of applying twice (client timeouts make retries inevitable).
-    const aid = (m.msg as { aid?: string }).aid;
+    const aidRaw = (m.msg as { aid?: unknown }).aid;
+    // Length-bound the id: unbounded ids would let one client balloon the
+    // 20k-entry receipt table into a memory-denial vector.
+    if (aidRaw !== undefined && (typeof aidRaw !== 'string' || aidRaw.length === 0 || aidRaw.length > 64)) {
+      gw.send({ t: 'actRes', reqId: m.reqId, ok: false, error: 'Bad action id.' } satisfies SimToGw);
+      return;
+    }
+    const aid = aidRaw as string | undefined;
     const dedupKey = aid ? `${m.playerId}|${aid}` : null;
     if (dedupKey) {
       const prior = actDedup.get(dedupKey);
+      if (prior && prior.pending) {
+        // A concurrent duplicate must NOT double-apply and must not lie about
+        // the outcome — the first submission is still executing.
+        gw.send({ t: 'actRes', reqId: m.reqId, ok: false, error: 'That action is still being processed — wait for its result.' } satisfies SimToGw);
+        return;
+      }
       if (prior) {
         gw.send({
           t: 'actRes',
@@ -605,6 +618,9 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
         } satisfies SimToGw);
         return;
       }
+      // Reserve BEFORE executing: the async gaps below (pathfinding hint,
+      // WAL fsync) must not let a concurrent duplicate slip past the lookup.
+      actDedup.set(dedupKey, { ok: false, pending: true });
     }
     try {
       // 2d: run attack pathfinding in the worker pool before applying, so the

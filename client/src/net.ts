@@ -35,12 +35,15 @@ export class Net {
   }
 
   private aidSeq = 0;
+  // Random per-page-load scope: without it, every reload restarts the counter
+  // at w1 and the server's dedup table silently swallows the "retried" ids.
+  private aidScope = Math.random().toString(36).slice(2, 10);
 
   send(msg: ClientMsg) {
     // Every mutation carries an action id: the server dedups retries, and the
     // ack (ok or error) correlates exactly — same contract the agents use.
     const MUTATIONS_EXEMPT = new Set(['auth', 'view', 'leaderboard', 'adminStats']);
-    const out = MUTATIONS_EXEMPT.has(msg.type) ? msg : { ...msg, aid: `w${++this.aidSeq}` };
+    const out = MUTATIONS_EXEMPT.has(msg.type) ? msg : { ...msg, aid: `w${this.aidScope}-${++this.aidSeq}` };
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(out));
     } else {

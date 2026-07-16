@@ -73,6 +73,9 @@ export class AgentClient {
   };
   private pending = new Map<string, Pending>();
   private aidSeq = 0;
+  /** Random per-instance scope so reconnecting clients never collide with a
+   * previous instance's action ids in the server's dedup table. */
+  private aidScope = Math.random().toString(36).slice(2, 10);
   private closed = false;
 
   private constructor(ws: WebSocket, uid: string, name: string) {
@@ -191,7 +194,7 @@ export class AgentClient {
       if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
         return resolve({ ok: false, rttMs: 0, error: 'not connected' });
       }
-      const aid = `a${++this.aidSeq}`;
+      const aid = `a${this.aidScope}-${++this.aidSeq}`;
       const timer = setTimeout(() => {
         if (this.pending.delete(aid)) {
           this.stats.errors++;
