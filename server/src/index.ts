@@ -13,7 +13,7 @@
  * inline fallback — findPath is deterministic, so WAL replay just recomputes).
  */
 import { type ChildProcess, fork } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { dirname, join } from 'node:path';
@@ -196,31 +196,70 @@ function saveWorldSync(world: World) {
 const game = new Game(loadWorld());
 const pathPool = new PathPool(PATH_WORKERS);
 
+// Bounded (playerId|aid) → outcome table so retried action ids are idempotent;
+// insertion-order eviction. Declared before WAL recovery, which seeds it.
+const actDedup = new Map<string, { ok: boolean; error?: string }>();
+function rememberAct(key: string, result: { ok: boolean; error?: string }) {
+  actDedup.set(key, result);
+  if (actDedup.size > 20_000) {
+    for (const k of actDedup.keys()) {
+      actDedup.delete(k);
+      if (actDedup.size <= 15_000) break;
+    }
+  }
+}
+
 // ---- research ledger (RESEARCH=1): append-only event JSONL, separate from
 // the recovery WAL. Records interactions + exposure for network analysis.
 const RESEARCH = process.env.RESEARCH === '1';
 const RESEARCH_LOG = process.env.RESEARCH_LOG ?? join(DATA_DIR, 'research.jsonl');
+// Every event ships in an envelope: run id, monotonically increasing sequence,
+// code/rules stamp and game speed — so events dedupe across restarts and runs
+// can never be pooled across incompatible regimes.
+const RUN_ID = `${Date.now().toString(36)}-${process.pid}`;
+let ledgerSeq = 0;
 let ledgerQueue: string[] = [];
 let ledgerFlushing = false;
+/** True while WAL recovery replays history — replayed actions must NOT
+ * re-emit research events (they already happened; re-logging them would
+ * duplicate history with fresh envelopes). */
+let replayingWal = false;
 function ledger(e: Record<string, unknown>) {
-  if (!RESEARCH) return;
-  ledgerQueue.push(JSON.stringify(e) + '\n');
+  if (!RESEARCH || replayingWal) return;
+  ledgerQueue.push(
+    JSON.stringify({ run: RUN_ID, seq: ++ledgerSeq, rules: RULES_VERSION, speed: GAME_SPEED, ...e }) + '\n',
+  );
   if (ledgerFlushing) return;
   ledgerFlushing = true;
-  setTimeout(async () => {
-    const batch = ledgerQueue.join('');
+  setTimeout(() => void flushLedger(), 500);
+}
+async function flushLedger() {
+  const batch = ledgerQueue.join('');
+  ledgerQueue = [];
+  ledgerFlushing = false;
+  if (!batch) return;
+  try {
+    await (await import('node:fs/promises')).appendFile(RESEARCH_LOG, batch);
+  } catch (err) {
+    console.error('research ledger write failed:', err);
+  }
+}
+/** Synchronous last-chance drain so a normal shutdown never loses the tail. */
+function drainLedgerSync() {
+  if (!ledgerQueue.length) return;
+  try {
+    appendFileSync(RESEARCH_LOG, ledgerQueue.join(''));
     ledgerQueue = [];
-    ledgerFlushing = false;
-    try {
-      await (await import('node:fs/promises')).appendFile(RESEARCH_LOG, batch);
-    } catch (err) {
-      console.error('research ledger write failed:', err);
-    }
-  }, 500);
+  } catch {
+    /* nothing more we can do on the way down */
+  }
 }
 if (RESEARCH) {
   game.onEvent = (e: ResearchEvent) => ledger(e as unknown as Record<string, unknown>);
-  console.log(`research ledger → ${RESEARCH_LOG}`);
+  // The existing SIGINT/SIGTERM handler saves the world then process.exit()s,
+  // which fires 'exit' — this sync drain is the last thing that runs.
+  process.on('exit', drainLedgerSync);
+  console.log(`research ledger → ${RESEARCH_LOG} (run ${RUN_ID})`);
 }
 
 /**
@@ -294,6 +333,7 @@ const wal = new Wal(process.env.WAL_FILE ?? join(DATA_DIR, 'wal.log'));
 {
   const entries = wal.recover(game.world.walSeq);
   let replayed = 0;
+  replayingWal = true;
   for (const e of entries) {
     try {
       game.tick(e.t); // advance due events to the entry's original moment
@@ -301,6 +341,10 @@ const wal = new Wal(process.env.WAL_FILE ?? join(DATA_DIR, 'wal.log'));
         if (!game.findByUid(e.u.uid)) game.createPlayer(e.u.uid, e.u.email, e.u.name, e.t);
       } else if (e.k === 'act' && e.p && e.m) {
         applyAction(e.p, e.m as ClientMsg, e.t);
+        // Seed the dedup table so a client retrying a pre-crash action id
+        // after recovery does NOT apply it a second time.
+        const aid = (e.m as { aid?: string }).aid;
+        if (aid) rememberAct(`${e.p}|${aid}`, { ok: true });
       }
       replayed++;
     } catch (err) {
@@ -308,6 +352,7 @@ const wal = new Wal(process.env.WAL_FILE ?? join(DATA_DIR, 'wal.log'));
     }
     game.world.walSeq = Math.max(game.world.walSeq, e.q);
   }
+  replayingWal = false;
   if (entries.length) console.log(`WAL: replayed ${replayed}/${entries.length} entries after snapshot`);
 }
 
@@ -323,6 +368,7 @@ function bankSession(sid: string, now: number) {
   if (!player) return;
   const durMs = Math.max(0, now - s.loginAt);
   player.stats.totalOnlineMs += durMs;
+  ledger({ t: now, kind: 'logout', a: player.id, d: { durMs } });
   player.stats.sessions.push({ at: s.loginAt, durMs });
   if (player.stats.sessions.length > 50) {
     player.stats.sessions.splice(0, player.stats.sessions.length - 50);
@@ -491,12 +537,17 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
           return;
         }
         player = game.createPlayer(m.uid, m.email, m.name, now);
-        await wal.append({
-          k: 'newp',
-          q: ++game.world.walSeq,
-          t: now,
-          u: { uid: m.uid, email: m.email, name: m.name },
-        });
+        try {
+          await wal.append({
+            k: 'newp',
+            q: ++game.world.walSeq,
+            t: now,
+            u: { uid: m.uid, email: m.email, name: m.name },
+          });
+        } catch (walErr) {
+          console.error('[FATAL] WAL append failed after player creation — stopping:', walErr);
+          process.exit(1);
+        }
       } else if (m.email && player.email !== m.email) {
         player.email = m.email;
       }
@@ -504,6 +555,7 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
       player.stats.logins++;
       player.stats.lastLoginAt = now;
       liveSessions.set(m.sid, { playerId: player.id, loginAt: now });
+      ledger({ t: now, kind: 'login', a: player.id });
       gw.send({
         t: 'loginRes',
         reqId: m.reqId,
@@ -536,6 +588,24 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
     return;
   }
   if (m.t === 'act') {
+    // Idempotency: a retried action id returns the ORIGINAL outcome instead
+    // of applying twice (client timeouts make retries inevitable).
+    const aid = (m.msg as { aid?: string }).aid;
+    const dedupKey = aid ? `${m.playerId}|${aid}` : null;
+    if (dedupKey) {
+      const prior = actDedup.get(dedupKey);
+      if (prior) {
+        gw.send({
+          t: 'actRes',
+          reqId: m.reqId,
+          ok: prior.ok,
+          ...(prior.ok
+            ? { now: Date.now(), me: buildMe(m.playerId, Date.now()), own: ownEntities(m.playerId, Date.now()) }
+            : { error: prior.error ?? 'Failed.' }),
+        } satisfies SimToGw);
+        return;
+      }
+    }
     try {
       // 2d: run attack pathfinding in the worker pool before applying, so the
       // sim thread never blocks on a long A*. march() falls back to inline
@@ -554,8 +624,18 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
       player.stats.lastSeenAt = applyNow;
       applyAction(m.playerId, m.msg, applyNow, hint);
       // The action succeeded — journal it and WAIT for the disk before the
-      // client is told: an acknowledged action is a durable action.
-      await wal.append({ k: 'act', q: ++game.world.walSeq, t: applyNow, p: m.playerId, m: m.msg });
+      // client is told: an acknowledged action is a durable action. If the
+      // journal itself fails AFTER the mutation, memory and disk have
+      // diverged — fail-stop rather than run in an inconsistent state
+      // (recovery replays the intact WAL; the unjournaled action is simply
+      // never acked, which keeps the contract honest).
+      try {
+        await wal.append({ k: 'act', q: ++game.world.walSeq, t: applyNow, p: m.playerId, m: m.msg });
+      } catch (walErr) {
+        console.error('[FATAL] WAL append failed after mutation — stopping to protect consistency:', walErr);
+        process.exit(1);
+      }
+      if (dedupKey) rememberAct(dedupKey, { ok: true });
       gw.send({
         t: 'actRes',
         reqId: m.reqId,
@@ -566,16 +646,14 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
         ...(ROAD_ACTIONS.has(m.msg.type) ? { roads: game.roadViews() } : {}),
       } satisfies SimToGw);
     } catch (err) {
-      gw.send({
-        t: 'actRes',
-        reqId: m.reqId,
-        ok: false,
-        error: err instanceof Error ? err.message : 'Something went wrong.',
-      } satisfies SimToGw);
+      const error = err instanceof Error ? err.message : 'Something went wrong.';
+      if (dedupKey) rememberAct(dedupKey, { ok: false, error });
+      gw.send({ t: 'actRes', reqId: m.reqId, ok: false, error } satisfies SimToGw);
     }
     return;
   }
 }
+
 
 function spawnGateway(i: number) {
   const gw = fork(GATEWAY_FILE, {

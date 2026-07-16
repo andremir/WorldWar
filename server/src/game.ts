@@ -138,7 +138,10 @@ export interface ResearchEvent {
     | 'alliance'
     | 'conquest'
     | 'sack'
-    | 'market_trade';
+    | 'market_trade'
+    | 'chat'
+    | 'login'
+    | 'logout';
   a: string;
   b?: string;
   loc?: [number, number];
@@ -293,6 +296,10 @@ const MAX_OPEN_PROPOSALS = 8;
 
 /** Game-hours → real ms at the current game speed. */
 const hrs = (h: number) => (h * 3_600_000) / GAME_SPEED;
+/** The oathbreaker mark must bite in REAL time too: at extreme speeds a pure
+ * game-time mark evaporates in minutes, biasing high-speed studies toward
+ * consequence-free betrayal. Floor: 15 real minutes. */
+const oathbreakerMs = () => Math.max(hrs(OATHBREAKER_HRS), 15 * 60_000);
 
 /** Standing relation between two players (key = sorted "a|b"). */
 export interface PairRelation {
@@ -1173,6 +1180,15 @@ export class Game {
       text,
     });
     if (this.world.chat.length > CHAT_RING) this.world.chat.splice(0, this.world.chat.length - CHAT_RING);
+    // Recipient set matters for diffusion studies: alliance chat reaches the
+    // member list; global chat reaches everyone online (recipients omitted).
+    const al = scope === 'alliance' ? this.world.alliances[player.allianceId!] : null;
+    this.emit({
+      t: now,
+      kind: 'chat',
+      a: player.id,
+      d: { scope, text, ...(al ? { recipients: al.memberIds.filter((m) => m !== player.id) } : {}) },
+    });
   }
 
   createAlliance(player: Player, nameIn: unknown, tagIn: unknown, now: number) {
@@ -1212,8 +1228,15 @@ export class Game {
   private removeFromAlliance(player: Player, al: Alliance, now: number, verb: string) {
     al.memberIds = al.memberIds.filter((id) => id !== player.id);
     player.allianceId = null;
+    this.emit({
+      t: now,
+      kind: 'alliance',
+      a: player.id,
+      d: { op: verb === 'left' ? 'leave' : 'expel', tag: al.tag, remaining: al.memberIds.length },
+    });
     if (al.memberIds.length === 0) {
       delete this.world.alliances[al.id];
+      this.emit({ t: now, kind: 'alliance', a: player.id, d: { op: 'dissolve', tag: al.tag } });
     } else {
       if (al.leaderId === player.id) al.leaderId = al.memberIds[0];
       for (const mid of al.memberIds) this.report(mid, `🤝 ${player.name} ${verb} the alliance.`, now);
@@ -1743,14 +1766,14 @@ export class Game {
         if (al) {
           this.emit({ t: now, kind: 'ally_betray', a: player.id, b: targetOwnerId, d: { alliance: al.tag } });
           this.removeFromAlliance(player, al, now, 'BETRAYED');
-          player.oathbreakerUntil = now + hrs(OATHBREAKER_HRS);
+          player.oathbreakerUntil = now + oathbreakerMs();
           this.report(player.id, `🚩 You attacked your own ally — expelled and marked an oathbreaker.`, now);
         }
       }
       const rel = this.relation(player.id, targetOwnerId);
       if (rel.truceUntil > now) {
         rel.truceUntil = 0;
-        player.oathbreakerUntil = now + hrs(OATHBREAKER_HRS);
+        player.oathbreakerUntil = now + oathbreakerMs();
         this.emit({ t: now, kind: 'truce_break', a: player.id, b: targetOwnerId });
         const victim = this.world.players[targetOwnerId];
         this.report(player.id, `🚩 You broke your truce with ${victim?.name ?? '???'} — you are marked an oathbreaker.`, now);
@@ -2322,6 +2345,20 @@ export class Game {
   /** Transfer a conquered city to the attacker; their surviving army garrisons it. */
   private captureCity(army: Army, city: City, attacker: Player, defender: Player | undefined, now: number) {
     const oldName = city.name;
+    // Market escrow is part of the spoils: the fallen city's open orders are
+    // torn up and their escrow (goods or gold) lands back in the city — which
+    // is about to belong to the conqueror. The old owner cannot cancel later
+    // and siphon a refund out of an enemy town.
+    for (const o of Object.values(this.world.orders)) {
+      if (o.cityId !== city.id) continue;
+      delete this.world.orders[o.id];
+      this.unindexOrder(o);
+      const goods = zeroRes();
+      if (o.side === 'sell') goods[o.res] = o.qty;
+      else goods.gold = o.qty * o.price;
+      this.deposit(city, goods, now);
+      this.report(o.ownerId, `📉 Your ${o.side} order (${o.qty} ${o.res}) at ${oldName} was seized in the conquest.`, now);
+    }
     // Remove from the old owner.
     if (defender) defender.cityIds = defender.cityIds.filter((id) => id !== city.id);
     // Hand it over.

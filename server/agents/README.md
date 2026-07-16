@@ -139,6 +139,11 @@ before concluding war is structurally dominated; at this horizon the arena
 says build economy, not soldiers.
 
 **DQN 300-episode championship (6-way, 30 episodes × 40 steps, 2026-07-15):**
+**[INVALIDATED — do not cite]** a review found the Bellman target maximized
+over illegal actions (no next-state mask in the replay buffer) and arena
+inference ran unmasked while training was masked — training and evaluation
+used different policies. Both fixed; retrain + rerun in progress. Original
+(invalid) numbers kept below for the record:
 after 12× more training (300 eps, idle rate 9.3%, eval +24% vs random), the
 DQN places **mid-table**: trader 1452 (26 wins) > goal-ladder 1167 (4 wins) >
 turtle 1023 > **dqn:trained 947** > farmer 898 > warlord 511 — turtle vs DQN

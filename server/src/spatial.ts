@@ -46,7 +46,38 @@ export function inView(lat: number, lng: number, v: Viewport): boolean {
 
 /** Does any point of a path fall inside the viewport? (cheap per-point check) */
 export function pathInView(points: { lat: number; lng: number }[], v: Viewport): boolean {
+  // A segment can cross the viewport with BOTH endpoints outside it (long
+  // marches, sea lanes) — test segment/rectangle intersection, not vertices.
   for (const p of points) if (inView(p.lat, p.lng, v)) return true;
+  for (let i = 1; i < points.length; i++) {
+    if (segmentIntersectsRect(points[i - 1], points[i], v)) return true;
+  }
+  return false;
+}
+
+/** Does segment AB intersect the viewport rectangle? (endpoints-outside case) */
+function segmentIntersectsRect(a: { lat: number; lng: number }, b: { lat: number; lng: number }, v: Viewport): boolean {
+  // Quick reject: segment bbox vs rect.
+  if (Math.max(a.lat, b.lat) < v.minLat || Math.min(a.lat, b.lat) > v.maxLat) return false;
+  if (Math.max(a.lng, b.lng) < v.minLng || Math.min(a.lng, b.lng) > v.maxLng) return false;
+  // Either endpoint inside was handled by the caller; test the four edges.
+  const edges: [number, number, number, number][] = [
+    [v.minLat, v.minLng, v.minLat, v.maxLng],
+    [v.maxLat, v.minLng, v.maxLat, v.maxLng],
+    [v.minLat, v.minLng, v.maxLat, v.minLng],
+    [v.minLat, v.maxLng, v.maxLat, v.maxLng],
+  ];
+  const cross = (ox: number, oy: number, ax: number, ay: number, bx: number, by: number) =>
+    (ax - ox) * (by - oy) - (ay - oy) * (bx - ox);
+  for (const [lat1, lng1, lat2, lng2] of edges) {
+    const d1 = cross(a.lat, a.lng, b.lat, b.lng, lat1, lng1);
+    const d2 = cross(a.lat, a.lng, b.lat, b.lng, lat2, lng2);
+    const d3 = cross(lat1, lng1, lat2, lng2, a.lat, a.lng);
+    const d4 = cross(lat1, lng1, lat2, lng2, b.lat, b.lng);
+    if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return true;
+  }
+  // Degenerate: segment fully spans the rect through the interior is covered
+  // by edge tests; collinear touches count as visible.
   return false;
 }
 

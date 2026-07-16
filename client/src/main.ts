@@ -216,6 +216,15 @@ function handleMessage(msg: ServerMsg) {
   } else if (msg.type === 'needName') {
     // Authenticated, but this account has no empire yet — ask for a name.
     showNameForm();
+  } else if (msg.type === 'ack') {
+    // Correlated action result (mutations carry an aid now). Success is
+    // reflected by the follow-up state push; only failures need surfacing.
+    if (!msg.ok && msg.error) {
+      if (isPlacing()) {
+        pendingFound = null;
+        foundError(msg.error);
+      } else toast(msg.error);
+    }
   } else if (msg.type === 'error') {
     if (!myPlayerId) {
       showAuthError(msg.message);

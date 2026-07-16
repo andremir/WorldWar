@@ -466,7 +466,9 @@ export function goalPolicy(seed: number): Policy {
 /** A policy from any "pick a macro index" brain (RL nets, genomes, random). */
 export function macroPolicy(
   name: string,
-  choose: (vec: number[], obs: Observation) => number,
+  /** Pick a macro index. `mask` is the legal-action estimate for THIS obs —
+   * trained brains must respect it or inference diverges from training. */
+  choose: (vec: number[], obs: Observation, mask: boolean[]) => number,
   seed: number,
 ): Policy {
   const rng = mulberry(seed);
@@ -478,7 +480,8 @@ export function macroPolicy(
         // Everyone needs a capital before the macro menu means anything.
         return PERSONAS.farmer(obs, rng, mem);
       }
-      const idx = Math.max(0, Math.min(N_MACROS - 1, Math.floor(choose(encodeObs(obs), obs))));
+      const mask = legalMask(obs, mem);
+      const idx = Math.max(0, Math.min(N_MACROS - 1, Math.floor(choose(encodeObs(obs), obs, mask))));
       return MACROS[idx].apply(obs, rng, mem);
     },
   });

@@ -96,8 +96,12 @@ def run(episodes, steps, eval_episodes, seed=7):
             if action == 0:
                 idle_actions += 1
             nobs, reward, done, _, info = env.step(action)
-            mask = info["action_mask"]
-            buf.append((obs, action, reward, nobs, done))
+            next_mask = info["action_mask"]
+            # The transition keeps the NEXT state's legal mask: the Bellman
+            # target must maximize over actions actually available in s2,
+            # or Q-values of illegal actions leak into training.
+            buf.append((obs, action, reward, nobs, done, next_mask))
+            mask = next_mask
             obs = nobs
             ep_reward += reward
             step_total += 1
@@ -109,9 +113,14 @@ def run(episodes, steps, eval_episodes, seed=7):
                 r = torch.tensor([x[2] for x in sample], dtype=torch.float32)
                 s2 = torch.tensor(np.array([x[3] for x in sample]))
                 d = torch.tensor([x[4] for x in sample], dtype=torch.float32)
+                m2 = torch.tensor(np.array([x[5] for x in sample], dtype=bool))
                 q = net(s).gather(1, a.unsqueeze(1)).squeeze(1)
                 with torch.no_grad():
-                    q2 = target(s2).max(1).values
+                    q2_all = target(s2)
+                    q2_all = q2_all.masked_fill(~m2, float("-inf"))
+                    q2 = q2_all.max(1).values
+                    # A state with no legal action contributes 0 future value.
+                    q2 = torch.where(torch.isinf(q2), torch.zeros_like(q2), q2)
                 tgt = r + gamma * q2 * (1 - d)
                 loss = nn.functional.smooth_l1_loss(q, tgt)
                 opt.zero_grad(); loss.backward(); opt.step()

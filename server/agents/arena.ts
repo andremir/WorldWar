@@ -52,14 +52,19 @@ function dqnPolicy(seed: number): Policy {
   if (net.w1[0].length !== OBS_DIM) {
     throw new Error(`brain expects obs_dim ${net.w1[0].length}, this build uses ${OBS_DIM} — retrain (agents/py/train_dqn.py)`);
   }
-  const forward = (x: number[]): number => {
+  // Masked argmax — the SAME policy class used during training. An unmasked
+  // argmax here would evaluate a different agent than the one trained.
+  const forward = (x: number[], mask: boolean[]): number => {
     const h = net.b1.map((b, j) => Math.max(0, b + net.w1[j].reduce((s, w, i) => s + w * x[i], 0)));
     const q = net.b2.map((b, a) => b + net.w2[a].reduce((s, w, j) => s + w * h[j], 0));
-    let best = 0;
-    for (let a = 1; a < q.length; a++) if (q[a] > q[best]) best = a;
-    return best;
+    let best = -1;
+    for (let a = 0; a < q.length; a++) {
+      if (!mask[a]) continue;
+      if (best === -1 || q[a] > q[best]) best = a;
+    }
+    return best === -1 ? 0 : best;
   };
-  return macroPolicy('dqn:trained', (vec) => forward(vec), seed);
+  return macroPolicy('dqn:trained', (vec, _obs, mask) => forward(vec, mask), seed);
 }
 
 const lineup = arg('lineup', 'persona:farmer,persona:warlord,goals:ladder,macro:random').split(',');
@@ -79,6 +84,9 @@ const runId = await mlflow.startRun('worldwar-arena', `arena-${lineup.length}way
 
 const totals = new Map<string, { scores: number[]; wins: number }>();
 for (const spec of lineup) totals.set(spec, { scores: [], wins: 0 });
+/** Every episode's raw observation row — retained in the results JSON so
+ * paired analyses can be recomputed later without rerunning the tournament. */
+const episodeRows: { ep: number; seats: string[]; scores: number[]; winners: string[] }[] = [];
 const elo = new Map<string, number>();
 for (const spec of lineup) elo.set(spec, 1000);
 const ELO_K = 24;
@@ -97,12 +105,16 @@ for (let ep = 0; ep < EPISODES; ep++) {
     if (r.done) break;
   }
   const finals = env.finalScores();
-  const winner = finals.indexOf(Math.max(...finals));
+  // Ties share the win instead of defaulting to the first seat.
+  const top = Math.max(...finals);
+  const winnerIdxs = finals.flatMap((s, i) => (s === top ? [i] : []));
+  const winner = winnerIdxs[0];
   seats.forEach((spec, i) => {
     const t = totals.get(spec)!;
     t.scores.push(finals[i]);
-    if (i === winner) t.wins++;
+    if (winnerIdxs.includes(i)) t.wins += 1 / winnerIdxs.length;
   });
+  episodeRows.push({ ep, seats: [...seats], scores: finals.map((s) => Math.round(s * 10) / 10), winners: winnerIdxs.map((i) => seats[i]) });
   // Elo: every seat pair is a head-to-head decided by final score.
   for (let i = 0; i < seats.length; i++) {
     for (let j = i + 1; j < seats.length; j++) {
@@ -140,12 +152,37 @@ board.forEach((r, i) =>
     `  ${i + 1}. ${r.spec}  Elo ${r.elo} · ${r.mean.toFixed(1)} ±${Number.isFinite(r.ci95) ? r.ci95.toFixed(1) : '∞'} · ${r.wins}/${r.episodes} wins`,
   ),
 );
-// Honest overlap warning: adjacent ranks whose CIs overlap are NOT separable.
+// Paired-difference separation: every episode contains both specs, so the
+// per-episode score DIFFERENCE is the right unit of analysis (it cancels
+// shared episode luck). A rank gap is "separable" only when the paired 95%
+// CI on the difference excludes zero.
+const tCrit = (df: number) => (df >= 30 ? 1.96 : df >= 20 ? 2.06 : df >= 10 ? 2.2 : 2.6);
+function pairedDiff(specA: string, specB: string): { mean: number; ci: number; n: number } | null {
+  const diffs: number[] = [];
+  for (const row of episodeRows) {
+    const ia = row.seats.indexOf(specA);
+    const ib = row.seats.indexOf(specB);
+    if (ia === -1 || ib === -1) continue;
+    diffs.push(row.scores[ia] - row.scores[ib]);
+  }
+  const n = diffs.length;
+  if (n < 2) return null;
+  const mean = diffs.reduce((a, b) => a + b, 0) / n;
+  const sd = Math.sqrt(diffs.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1));
+  return { mean, ci: (tCrit(n - 1) * sd) / Math.sqrt(n), n };
+}
+const pairedTable: Record<string, { vs: string; meanDiff: number; ci95: number; n: number; separable: boolean }> = {};
 for (let i = 0; i + 1 < board.length; i++) {
   const a = board[i];
   const b = board[i + 1];
-  if (Number.isFinite(a.ci95) && Number.isFinite(b.ci95) && Math.abs(a.mean - b.mean) < a.ci95 + b.ci95) {
-    console.log(`  ⚠ ranks ${i + 1}–${i + 2} (${a.spec} vs ${b.spec}) are statistically inseparable at these sample sizes`);
+  const d = pairedDiff(a.spec, b.spec);
+  if (!d) continue;
+  const separable = Math.abs(d.mean) > d.ci;
+  pairedTable[`${a.spec}|${b.spec}`] = { vs: b.spec, meanDiff: Math.round(d.mean * 10) / 10, ci95: Math.round(d.ci * 10) / 10, n: d.n, separable };
+  if (!separable) {
+    console.log(`  ⚠ ranks ${i + 1}–${i + 2} (${a.spec} vs ${b.spec}): paired Δ ${d.mean.toFixed(1)} ±${d.ci.toFixed(1)} includes 0 — NOT separable`);
+  } else {
+    console.log(`  ✓ ranks ${i + 1}–${i + 2} (${a.spec} vs ${b.spec}): paired Δ ${d.mean.toFixed(1)} ±${d.ci.toFixed(1)} — separable`);
   }
 }
 await mlflow.logMetrics(
@@ -160,6 +197,13 @@ await mlflow.endRun(runId);
 const outDir = join(dirname(fileURLToPath(import.meta.url)), 'results');
 mkdirSync(outDir, { recursive: true });
 const outFile = join(outDir, `arena-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
-writeFileSync(outFile, JSON.stringify({ meta: META, preliminary: PRELIM, lineup, episodes: EPISODES, steps: STEPS, board }, null, 2));
+writeFileSync(
+  outFile,
+  JSON.stringify(
+    { meta: META, preliminary: PRELIM, lineup, episodes: EPISODES, steps: STEPS, board, paired: pairedTable, episodeRows },
+    null,
+    2,
+  ),
+);
 console.log(`results → ${outFile}`);
 process.exit(0);

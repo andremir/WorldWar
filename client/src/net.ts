@@ -34,11 +34,17 @@ export class Net {
     };
   }
 
+  private aidSeq = 0;
+
   send(msg: ClientMsg) {
+    // Every mutation carries an action id: the server dedups retries, and the
+    // ack (ok or error) correlates exactly — same contract the agents use.
+    const MUTATIONS_EXEMPT = new Set(['auth', 'view', 'leaderboard', 'adminStats']);
+    const out = MUTATIONS_EXEMPT.has(msg.type) ? msg : { ...msg, aid: `w${++this.aidSeq}` };
     if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
+      this.ws.send(JSON.stringify(out));
     } else {
-      this.queue.push(msg);
+      this.queue.push(out);
     }
   }
 }

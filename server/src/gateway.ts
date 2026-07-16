@@ -58,7 +58,10 @@ function ask<T extends SimToGw>(msg: GwToSim & { reqId: number }): Promise<T> {
     pending.set(msg.reqId, resolve as (res: SimToGw) => void);
     process.send!(msg);
     setTimeout(() => {
-      if (pending.delete(msg.reqId)) reject(new Error('Server is busy — try again.'));
+      // Ambiguous outcome: the sim may still complete this action after the
+      // timeout. With aid-dedup on the sim, retrying the SAME action id is
+      // safe (it returns the original result instead of re-applying).
+      if (pending.delete(msg.reqId)) reject(new Error('No reply from the server — the action may still apply; retrying is safe.'));
     }, 15_000);
   });
 }
@@ -160,6 +163,10 @@ interface Session {
   /** null = next push must be a full snapshot (new identity or view change). */
   cache: DeltaCache | null;
   me: MeBlock | null;
+  /** FIFO execution chain: a session's messages apply strictly in the order
+   * sent — a slow action (attack pathfinding) can never be overtaken by a
+   * later one (market order, second attack). */
+  queue: Promise<void>;
 }
 
 const sessions = new Set<Session>();
@@ -498,6 +505,7 @@ wss.on('connection', (ws) => {
     view: null,
     cache: null,
     me: null,
+    queue: Promise.resolve(),
   };
   sessions.add(session);
   let tokens = RATE_BURST;
@@ -524,11 +532,14 @@ wss.on('connection', (ws) => {
     } catch {
       return send(ws, { type: 'error', message: 'Bad message.' });
     }
-    handleMessage(session, msg).catch((err) => {
-      const text = err instanceof Error ? err.message : 'Something went wrong.';
-      if (msg.aid) send(ws, { type: 'ack', aid: msg.aid, ok: false, error: text });
-      else send(ws, { type: 'error', message: text });
-    });
+    // FIFO: strictly one in-flight message per session, in arrival order.
+    session.queue = session.queue.then(() =>
+      handleMessage(session, msg).catch((err) => {
+        const text = err instanceof Error ? err.message : 'Something went wrong.';
+        if (msg.aid) send(ws, { type: 'ack', aid: msg.aid, ok: false, error: text });
+        else send(ws, { type: 'error', message: text });
+      }),
+    );
   });
 
   const bye = () => {

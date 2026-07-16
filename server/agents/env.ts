@@ -194,7 +194,12 @@ export class WorldWarEnv {
     return obs;
   }
 
-  async step(actions: (ClientMsg | null)[]): Promise<{ obs: Observation[]; rewards: number[]; done: boolean }> {
+  async step(
+    actions: (ClientMsg | null)[],
+    /** Macro indices behind each action, when the caller chose via the macro
+     * menu — offline RL needs the index, not just the action type. */
+    actionIdx?: (number | null)[],
+  ): Promise<{ obs: Observation[]; rewards: number[]; done: boolean }> {
     await Promise.all(actions.map((a, i) => (a ? this.clients[i].act(a) : Promise.resolve(null))));
     await new Promise((r) => setTimeout(r, this.epochMs));
     this.steps++;
@@ -219,6 +224,7 @@ export class WorldWarEnv {
             n: this.steps,
             o: r3(encodeObs(obs[i])),
             a: actions[i] ? actions[i]!.type : null,
+            ...(actionIdx?.[i] != null ? { ai: actionIdx[i] } : {}),
             r: Math.round(rewards[i] * 1000) / 1000,
             d: done,
           },

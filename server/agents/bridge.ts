@@ -61,7 +61,7 @@ async function step(actionIdx: number) {
     ? MACROS[idx].apply(lastObs[0], learnerRng, learnerMem)
     : PERSONAS.farmer(lastObs[0], learnerRng, learnerMem); // must found before macros mean anything
   const oppActions = await Promise.all(opponents.map((p, i) => p.decide(lastObs[i + 1])));
-  const r = await env.step([learnerAction, ...oppActions]);
+  const r = await env.step([learnerAction, ...oppActions], [idx]);
   lastObs = r.obs;
   out({ obs: encodeObs(lastObs[0]), mask: legalMask(lastObs[0], learnerMem), reward: r.rewards[0], done: r.done });
 }

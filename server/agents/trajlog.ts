@@ -4,7 +4,8 @@
  * post-hoc behavior analysis).
  *
  * Enable with TRAJ_LOG=<path.jsonl>. Record kinds:
- *   meta     — one line per process: git/rules/argv stamp
+ *   meta     — one line per process: argv, sample rate, pid (git/rules/speed
+ *              stamps live in the paired MLflow run via meta.ts runMeta)
  *   decision — policy chose an action: obs vector (32-dim), policy name, action
  *   act      — an action attempt hit the server: payload, ok/error, rtt
  *   step     — gym env transition: obs vector, reward, step index
@@ -13,6 +14,7 @@
  * kept — they are the ground-truth event log). Buffered appends; a lost tail
  * on hard crash beats stalling 2,000 agents on fsync.
  */
+import { appendFileSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 
 const path = () => process.env.TRAJ_LOG ?? '';
@@ -64,6 +66,17 @@ async function drain() {
 }
 
 process.on('beforeExit', () => void drain());
+// process.exit() skips beforeExit — a synchronous last-chance drain makes
+// sure arena/swarm/evolve (which exit explicitly) never lose the tail.
+process.on('exit', () => {
+  if (!buf.length) return;
+  try {
+    appendFileSync(path(), buf.join('\n') + '\n');
+    buf = [];
+  } catch {
+    /* going down anyway */
+  }
+});
 
 /** Round an obs vector for compact JSON (3 decimals keeps RL fidelity). */
 export const r3 = (v: number[]) => v.map((x) => Math.round(x * 1000) / 1000);
