@@ -2648,6 +2648,29 @@ export class Game {
   }
 
   /** Cost/time/eligibility for the next upgrade of every building. */
+  /** Upgrade/unit catalogs are pure functions of BUILDING LEVELS (+coast):
+   * cache the expensive skeleton per level-signature and refresh only the
+   * per-call affordability booleans. At 2k players × up to 21 cities × every
+   * pub, recomputing cost curves dominated me-block construction. */
+  private catalogCache = new Map<string, { up: Record<BuildingId, UpgradeInfo>; units: Record<UnitId, UnitCostInfo> }>();
+
+  private catalogFor(city: City, coastal: boolean) {
+    const key = BUILDING_IDS.map((b) => city.buildings[b]).join(',') + (coastal ? '|C' : '');
+    let cat = this.catalogCache.get(key);
+    if (!cat) {
+      cat = { up: this.upgradeInfos(city, coastal), units: this.unitCostInfos(city) };
+      if (this.catalogCache.size > 4000) this.catalogCache.clear(); // bounded
+      this.catalogCache.set(key, cat);
+    }
+    // Affordability is the only resource-dependent field — refresh into a copy.
+    const upgrades = {} as Record<BuildingId, UpgradeInfo>;
+    for (const b of BUILDING_IDS) {
+      const u = cat.up[b];
+      upgrades[b] = { ...u, affordable: RES_IDS.every((r) => city.resources[r] >= u.cost[r]) };
+    }
+    return { upgrades, unitCosts: cat.units };
+  }
+
   private upgradeInfos(city: City, coastal: boolean): Record<BuildingId, UpgradeInfo> {
     const out = {} as Record<BuildingId, UpgradeInfo>;
     for (const b of BUILDING_IDS) {
@@ -2737,8 +2760,7 @@ export class Game {
       buildQueue: city.buildQueue ? { ...city.buildQueue } : null,
       trainQueue: city.trainQueue.map((t) => ({ ...t })),
       coastal,
-      upgrades: this.upgradeInfos(city, coastal),
-      unitCosts: this.unitCostInfos(city),
+      ...this.catalogFor(city, coastal),
       merchantShips: city.merchantShips,
       shipBuild: city.shipBuild ? { ...city.shipBuild } : null,
       shipCapacity: SHIP_CAPACITY,

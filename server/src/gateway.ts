@@ -99,6 +99,11 @@ const mirror = {
   // an off-view mover in 4 comparisons instead of walking its whole path.
   armyBbox: new Map<string, [number, number, number, number]>(),
   caravanBbox: new Map<string, [number, number, number, number]>(),
+  // NOTE (scale review): a mover spatial index was considered and rejected —
+  // long cross-continent marches give movers world-spanning bboxes, which
+  // degrade center+radius bucket queries to a full scan. The per-pub bbox
+  // precompute above already reduces the per-session mover test to 4 integer
+  // compares; measure before adding structure here.
 };
 
 function pathBbox(points: { lat: number; lng: number }[]): [number, number, number, number] {
