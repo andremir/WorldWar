@@ -197,6 +197,19 @@ export class WorldWarEnv {
   }
 
   async reset(): Promise<Observation[]> {
+    // The leased-port pattern has a TOCTOU window: two concurrent envs can
+    // occasionally collide (EADDRINUSE → child exits 1). One retry with a
+    // fresh lease absorbs it — observed once per ~1,200 episodes.
+    try {
+      return await this.resetInner();
+    } catch (err) {
+      if (this.portPinned !== null) throw err;
+      console.error(`env reset failed (${err instanceof Error ? err.message : err}) — retrying with a fresh port`);
+      return await this.resetInner();
+    }
+  }
+
+  private async resetInner(): Promise<Observation[]> {
     await this.close();
     this.port = this.portPinned ?? (await WorldWarEnv.freePort());
     const dir = mkdtempSync(join(tmpdir(), 'worldwar-env-'));
