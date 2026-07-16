@@ -344,7 +344,12 @@ for (const target of RAMP) {
     rttP50: pct(rtts, 0.5),
     rttP95: pct(rtts, 0.95),
     staleP95: pct(staleSamples, 0.95),
-    gate: pct(rtts, 0.95) <= 2000 && pct(staleSamples, 0.95) <= 10_000 ? 'PASS' : 'FAIL',
+    // Gate = latency + freshness + playability: a stage where most actions
+    // bounce isn't healthy even if the rejections come back fast.
+    gate:
+      pct(rtts, 0.95) <= 2000 && pct(staleSamples, 0.95) <= 10_000 && (totalActs ? actionsErr / totalActs : 0) <= 0.5
+        ? 'PASS'
+        : 'FAIL',
   };
   console.log(
     `founded ${founded}/${target} · actions ${stage.actions} · rtt p50 ${stage.rttP50}ms p95 ${stage.rttP95}ms · stale p95 ${stage.staleP95}ms · ${stage.gate}`,

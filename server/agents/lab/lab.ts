@@ -21,6 +21,22 @@ import { fileURLToPath } from 'node:url';
 const LAB_DIR = dirname(fileURLToPath(import.meta.url));
 const SERVER_DIR = join(LAB_DIR, '..', '..');
 
+/** Kill a spawned experiment/server's whole process GROUP — signalling the
+ * npx wrapper alone leaves tsx/node/forked sims alive, contaminating later
+ * studies. Spawns are detached so each owns a group. */
+function killTree(child: ChildProcess | null | undefined, sig: NodeJS.Signals = 'SIGTERM') {
+  if (!child || child.pid === undefined) return;
+  try {
+    process.kill(-child.pid, sig);
+  } catch {
+    try {
+      child.kill(sig);
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
 // Secrets (ANTHROPIC_API_KEY, …) live in server/.env — gitignored, same file
 // the game server uses. Real environment variables take precedence.
 try {
@@ -208,6 +224,7 @@ function launch(exp: Experiment) {
   const child = spawn(cmd, args, {
     cwd: cwd ?? SERVER_DIR,
     env: { ...process.env, MLFLOW_TRACKING_URI: MLFLOW },
+    detached: true, // own process group — kill(-pid) reaps npx wrapper + tsx + node + forked servers
   });
   children.set(exp.id, child);
   exp.status = 'running';
@@ -263,6 +280,7 @@ function startTestServer(speed: number, gateways: number, fresh: boolean) {
     }
   }
   const child = spawn('npx', ['tsx', 'src/index.ts'], {
+    detached: true, // own process group (see above)
     cwd: SERVER_DIR,
     env: {
       ...process.env,
@@ -371,7 +389,7 @@ const server = http.createServer(async (req, res) => {
       const exp = experiments.find((e) => e.id === body.id);
       if (!exp) return json(res, 404, { error: 'not found' });
       const child = children.get(exp.id);
-      if (child) child.kill('SIGTERM');
+      if (child) killTree(child);
       if (exp.status === 'running' || exp.status === 'queued' || exp.status === 'scheduled') exp.status = 'stopped';
       exp.endedAt = Date.now();
       persist();
@@ -383,7 +401,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true });
     }
     if (url.pathname === '/api/server/stop' && req.method === 'POST') {
-      testServer.child?.kill('SIGTERM');
+      killTree(testServer.child);
       return json(res, 200, { ok: true });
     }
     if (url.pathname === '/api/mlflow' && req.method === 'POST') {
@@ -411,8 +429,8 @@ server.listen(PORT, '127.0.0.1', () => {
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
-    for (const child of children.values()) child.kill('SIGTERM');
-    testServer.child?.kill('SIGTERM');
+    for (const child of children.values()) killTree(child);
+    killTree(testServer.child);
     persist();
     process.exit(0);
   });

@@ -63,7 +63,7 @@ async function step(actionIdx: number) {
   const oppActions = await Promise.all(opponents.map((p, i) => p.decide(lastObs[i + 1])));
   const r = await env.step([learnerAction, ...oppActions], [idx]);
   lastObs = r.obs;
-  out({ obs: encodeObs(lastObs[0]), mask: legalMask(lastObs[0], learnerMem), reward: r.rewards[0], done: r.done });
+  out({ obs: encodeObs(lastObs[0]), mask: legalMask(lastObs[0], learnerMem), reward: r.rewards[0], done: r.done, rejected: r.rejected[0] });
 }
 
 const rl = createInterface({ input: process.stdin });

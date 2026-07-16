@@ -67,7 +67,11 @@ class WorldWarEnv(gym.Env):
     def step(self, action):
         res = self._rpc({"cmd": "step", "action": int(action)})
         obs = np.array(res["obs"], dtype=np.float32)
-        info = {"action_mask": np.array(res.get("mask", [True] * self.action_space.n), dtype=bool)}
+        info = {
+            "action_mask": np.array(res.get("mask", [True] * self.action_space.n), dtype=bool),
+            # True when the server rejected the action (distinct from a no-op).
+            "rejected": bool(res.get("rejected", False)),
+        }
         return obs, float(res["reward"]), bool(res["done"]), False, info
 
     def close(self):

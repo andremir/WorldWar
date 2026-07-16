@@ -217,8 +217,9 @@ function diffClass<T extends { id: string }>(
   views: T[],
   cached: Map<string, number>,
   hashes: Map<string, number>,
-): { upsert: T[]; remove: string[] } {
+): { upsert: T[]; remove: string[]; fresh: string[] } {
   const upsert: T[] = [];
+  const fresh: string[] = [];
   const seen = new Set<string>();
   for (const v of views) {
     seen.add(v.id);
@@ -226,6 +227,7 @@ function diffClass<T extends { id: string }>(
     // slipped in outside a pub (defensive — merge points keep hashes fresh).
     const h = hashes.get(v.id) ?? hashView(v);
     if (cached.get(v.id) !== h) {
+      if (!cached.has(v.id)) fresh.push(v.id); // first delivery to this session
       upsert.push(v);
       cached.set(v.id, h);
     }
@@ -237,7 +239,7 @@ function diffClass<T extends { id: string }>(
       cached.delete(id);
     }
   }
-  return { upsert, remove };
+  return { upsert, remove, fresh };
 }
 
 /**
@@ -336,6 +338,17 @@ function buildState(session: Session, now: number, includeRoads = true): StateMs
   };
 }
 
+/** Research-mode exposure edges: which entities reached this player, when.
+ * First-seen per cache lifetime (a view change is a genuine re-exposure). */
+const EXPOSURE = process.env.RESEARCH === '1';
+function logExposure(session: Session, ids: string[]) {
+  if (!EXPOSURE || !session.playerId || ids.length === 0) return;
+  // Chunk so a whole-world snapshot never produces an oversized IPC message.
+  for (let i = 0; i < ids.length; i += 500) {
+    tell({ t: 'exposure', playerId: session.playerId, ids: ids.slice(i, i + 500) });
+  }
+}
+
 function pushState(session: Session, now = Date.now()) {
   if (!session.playerId) return;
   // Backpressure: a client that can't drain its socket doesn't get more world
@@ -359,6 +372,12 @@ function pushState(session: Session, now = Date.now()) {
     for (const v of full.world.caravans) cache.caravans.set(v.id, mirror.caravanHash.get(v.id) ?? hashView(v));
     session.cache = cache;
     send(session.ws, full);
+    // A full snapshot exposes everything in it.
+    logExposure(session, [
+      ...full.world.cities.map((e) => e.id),
+      ...full.world.armies.map((e) => e.id),
+      ...full.world.caravans.map((e) => e.id),
+    ]);
     return;
   }
 
@@ -368,6 +387,7 @@ function pushState(session: Session, now = Date.now()) {
   const armies = diffClass(full.world.armies, c.armies, mirror.armyHash);
   const caravans = diffClass(full.world.caravans, c.caravans, mirror.caravanHash);
   c.roadsHash = mirror.roadsHash;
+  logExposure(session, [...cities.fresh, ...armies.fresh, ...caravans.fresh]);
 
   send(session.ws, {
     type: 'delta',

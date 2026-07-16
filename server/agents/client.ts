@@ -122,6 +122,9 @@ export class AgentClient {
 
   private handle(msg: ServerMsg) {
     if (msg.type === 'ack') {
+      // IN_FLIGHT is not a final outcome — the original submission is still
+      // executing; keep the pending entry and wait for the real ack.
+      if (!msg.ok && msg.error === 'IN_FLIGHT') return;
       const p = this.pending.get(msg.aid);
       if (p) {
         this.pending.delete(msg.aid);
@@ -195,13 +198,26 @@ export class AgentClient {
         return resolve({ ok: false, rttMs: 0, error: 'not connected' });
       }
       const aid = `a${this.aidScope}-${++this.aidSeq}`;
-      const timer = setTimeout(() => {
-        if (this.pending.delete(aid)) {
-          this.stats.errors++;
-          resolve({ ok: false, rttMs: 20_000, error: 'act timeout' });
-        }
-      }, 20_000);
-      this.pending.set(aid, { sentAt: Date.now(), resolve, timer });
+      const sentAt = Date.now();
+      // Timeouts are AMBIGUOUS (the sim may still complete the action), so
+      // retry the SAME id once — server-side dedup makes that safe: we either
+      // get the original outcome or trigger a genuinely fresh attempt.
+      let retried = false;
+      const arm = () =>
+        setTimeout(() => {
+          if (!this.pending.has(aid)) return;
+          if (!retried && !this.closed && this.ws.readyState === WebSocket.OPEN) {
+            retried = true;
+            this.pending.get(aid)!.timer = arm();
+            this.ws.send(JSON.stringify({ ...msg, aid }));
+            return;
+          }
+          if (this.pending.delete(aid)) {
+            this.stats.errors++;
+            resolve({ ok: false, rttMs: Date.now() - sentAt, error: 'act timeout (outcome ambiguous)' });
+          }
+        }, 20_000);
+      this.pending.set(aid, { sentAt, resolve, timer: arm() });
       this.stats.actions++;
       this.ws.send(JSON.stringify({ ...msg, aid }));
     });

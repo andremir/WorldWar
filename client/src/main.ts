@@ -219,7 +219,8 @@ function handleMessage(msg: ServerMsg) {
   } else if (msg.type === 'ack') {
     // Correlated action result (mutations carry an aid now). Success is
     // reflected by the follow-up state push; only failures need surfacing.
-    if (!msg.ok && msg.error) {
+    // IN_FLIGHT means a duplicate was suppressed — nothing to show.
+    if (!msg.ok && msg.error && msg.error !== 'IN_FLIGHT') {
       if (isPlacing()) {
         pendingFound = null;
         foundError(msg.error);

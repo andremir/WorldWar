@@ -2780,7 +2780,11 @@ export class Game {
       departAt: army.departAt,
       arriveAt: army.arriveAt,
     };
-    if (army.ownerId === forPlayerId) view.units = { ...army.units };
+    if (army.ownerId === forPlayerId) {
+      view.units = { ...army.units };
+      const l = army.loot;
+      view.lootTotal = Math.round(l.food + l.wood + l.stone + l.gold);
+    }
     return view;
   }
 
@@ -2803,6 +2807,7 @@ export class Game {
     if (caravan.ownerId === forPlayerId) {
       view.cargo = { ...caravan.cargo };
       if (caravan.escort) view.escort = { ...caravan.escort };
+      if (caravan.ships) view.ships = caravan.ships;
     }
     return view;
   }

@@ -53,6 +53,8 @@ const DEFAULT_WEIGHTS: RewardWeights = {
 export interface EnvOptions {
   players?: number;
   gameSpeed?: number;
+  /** Deterministic episodes: sim advances only via explicit /advance calls. */
+  logical?: boolean;
   /** Step length in GAME-HOURS (logical time) — preferred over epochMs. */
   epochGameHours?: number;
   epochMs?: number;
@@ -93,6 +95,9 @@ export class WorldWarEnv {
 
   private server: ChildProcess | null = null;
   private episodeDir: string | null = null;
+  /** Logical-clock mode: the server only advances via explicit /advance —
+   * observations no longer depend on OS timers or publication phase. */
+  readonly logical: boolean;
   private clients: AgentClient[] = [];
   private lastScores: number[] = [];
   private steps = 0;
@@ -108,8 +113,13 @@ export class WorldWarEnv {
     this.portPinned = opts.port ?? null;
     this.port = this.portPinned ?? 0; // real port leased in reset()
     this.autoFound = opts.autoFound ?? true;
+    this.logical = opts.logical ?? false;
   }
 
+  /** CONSERVED net worth: assets keep their value while in motion. Without
+   * the in-flight terms, dispatching an army or posting a market order reads
+   * as instant wealth destruction — which structurally rewards turtling and
+   * fabricates "war doesn't pay" (review finding, 2026-07-16). */
   score(obs: Observation): number {
     const w = this.weights;
     let s = 0;
@@ -122,6 +132,24 @@ export class WorldWarEnv {
       s += c.merchantShips * w.units;
     }
     s += obs.world.nodes.filter((n) => n.outpost?.ownerId === obs.playerId).length * w.outposts;
+    // Armies in flight: the units still exist, and so does their loot.
+    for (const a of obs.world.armies) {
+      if (a.ownerId !== obs.playerId || !a.units) continue;
+      s += (a.units.militia + a.units.knight + a.units.catapult + a.units.galley) * w.units;
+      s += (a.lootTotal ?? 0) * w.resources;
+    }
+    // Caravans in flight: cargo, escorts, and the ships carrying them.
+    for (const c of obs.world.caravans) {
+      if (c.ownerId !== obs.playerId) continue;
+      s += c.cargoTotal * w.resources;
+      s += c.escortTotal * w.units;
+      s += (c.ships ?? 0) * w.units;
+    }
+    // Market escrow is wealth committed, not destroyed: sells hold goods,
+    // buys hold gold at the limit price.
+    for (const o of obs.me.orders ?? []) {
+      s += (o.side === 'sell' ? o.qty : o.qty * o.price) * w.resources;
+    }
     return s;
   }
 
@@ -157,6 +185,7 @@ export class WorldWarEnv {
         GATEWAYS: '1',
         PATH_WORKERS: '0',
         METRICS: '',
+        ...(this.logical ? { LOGICAL_TIME: '1' } : {}),
       },
       stdio: 'ignore',
     });
@@ -187,7 +216,13 @@ export class WorldWarEnv {
           c.act({ type: 'found', lat: SPAWNS[i % SPAWNS.length][0], lng: SPAWNS[i % SPAWNS.length][1], cityName: `Env${i} City` }),
         ),
       );
-      await new Promise((r) => setTimeout(r, 500));
+      if (this.logical) {
+        // Publish the founded world so first observations are complete.
+        await this.advance(0);
+        await new Promise((r) => setTimeout(r, 60));
+      } else {
+        await new Promise((r) => setTimeout(r, 500));
+      }
     }
 
     this.steps = 0;
@@ -201,9 +236,19 @@ export class WorldWarEnv {
     /** Macro indices behind each action, when the caller chose via the macro
      * menu — offline RL needs the index, not just the action type. */
     actionIdx?: (number | null)[],
-  ): Promise<{ obs: Observation[]; rewards: number[]; done: boolean }> {
-    await Promise.all(actions.map((a, i) => (a ? this.clients[i].act(a) : Promise.resolve(null))));
-    await new Promise((r) => setTimeout(r, this.epochMs));
+  ): Promise<{ obs: Observation[]; rewards: number[]; done: boolean; rejected: boolean[] }> {
+    // Keep the ack results: a learner must be able to tell a rejected action
+    // from a legitimate no-op, or the server's "no" is invisible to it.
+    const results = await Promise.all(actions.map((a, i) => (a ? this.clients[i].act(a) : Promise.resolve(null))));
+    const rejected = results.map((r) => (r ? !r.ok : false));
+    if (this.logical) {
+      // Deterministic epoch: the sim advances exactly epochMs and publishes
+      // once; a short drain lets the push reach the clients.
+      await this.advance(this.epochMs);
+      await new Promise((r) => setTimeout(r, 60));
+    } else {
+      await new Promise((r) => setTimeout(r, this.epochMs));
+    }
     this.steps++;
     const obs = this.clients.map((c) => c.observe());
     const scores = obs.map((o) => this.score(o));
@@ -229,17 +274,27 @@ export class WorldWarEnv {
             ...(actionIdx?.[i] != null ? { ai: actionIdx[i] } : {}),
             r: Math.round(rewards[i] * 1000) / 1000,
             d: done,
+            ...(rejected[i] ? { rej: true } : {}),
           },
           true,
         );
       }
     }
-    return { obs, rewards, done };
+    return { obs, rewards, done, rejected };
   }
 
   /** Final absolute scores (not deltas) — for leaderboards. */
   finalScores(): number[] {
     return this.clients.map((c) => this.score(c.observe()));
+  }
+
+  /** Logical mode: step the child sim exactly `ms` and publish once. */
+  private async advance(ms: number) {
+    await fetch(`http://127.0.0.1:${this.port + 1}/advance`, {
+      method: 'POST',
+      body: JSON.stringify({ ms }),
+      signal: AbortSignal.timeout(30_000),
+    });
   }
 
   async close() {

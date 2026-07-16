@@ -169,6 +169,8 @@ export interface ArmyView {
   arriveAt: number;
   /** Only present on your own armies. */
   units?: Record<UnitId, number>;
+  /** Loot the army carries home — owner only (net-worth accounting). */
+  lootTotal?: number;
 }
 
 export interface CaravanView {
@@ -188,6 +190,8 @@ export interface CaravanView {
   cargo?: Resources;
   /** Exact escort composition, owner only. */
   escort?: Record<UnitId, number>;
+  /** Merchant ships carrying this cargo — owner only (net-worth accounting). */
+  ships?: number;
 }
 
 /** A standing supply route that auto-ships resources between two of your cities. */

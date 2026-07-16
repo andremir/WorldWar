@@ -193,7 +193,16 @@ function saveWorldSync(world: World) {
   wal.rotate();
 }
 
-const game = new Game(loadWorld());
+// ---- logical-clock research mode (LOGICAL_TIME=1) ----
+// The sim advances ONLY via explicit /advance calls: no tick or broadcast
+// timers, and every action applies at the logical instant. This removes OS
+// scheduling, publication phase, and IPC arrival timing from experimental
+// outcomes — seeded RNG alone cannot do that.
+const LOGICAL = process.env.LOGICAL_TIME === '1';
+let simNow = Number(process.env.LOGICAL_EPOCH ?? 1_800_000_000_000);
+const simTime = () => (LOGICAL ? simNow : Date.now());
+
+const game = new Game(loadWorld(), simTime);
 const pathPool = new PathPool(PATH_WORKERS);
 
 // Bounded (playerId|aid) → outcome table so retried action ids are idempotent;
@@ -334,6 +343,16 @@ const wal = new Wal(process.env.WAL_FILE ?? join(DATA_DIR, 'wal.log'));
   const entries = wal.recover(game.world.walSeq);
   let replayed = 0;
   replayingWal = true;
+  // Rules mismatch = a different game: replaying v3 actions under v4 code
+  // produces a world that never existed. Refuse unless the operator accepts.
+  const foreign = entries.find((e) => e.r !== undefined && e.r !== RULES_VERSION);
+  if (foreign && process.env.WAL_ALLOW_RULES_MISMATCH !== '1') {
+    console.error(
+      `[FATAL] WAL entry seq ${foreign.q} was executed under rules v${foreign.r}, this build is v${RULES_VERSION} — ` +
+        `replay would rewrite history. Set WAL_ALLOW_RULES_MISMATCH=1 to accept the divergence.`,
+    );
+    process.exit(1);
+  }
   for (const e of entries) {
     try {
       game.tick(e.t); // advance due events to the entry's original moment
@@ -509,7 +528,7 @@ let listening = false;
 let shuttingDown = false;
 
 async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
-  const now = Date.now();
+  const now = simTime();
   if (m.t === 'gwReady') {
     readyCount++;
     if (readyCount >= GATEWAYS && !listening) startListening();
@@ -528,6 +547,11 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
     ledger({ t: now, kind: 'exposure', a: m.playerId, d: m.view });
     return;
   }
+  if (m.t === 'exposure') {
+    // Exact delivery edges: these entity ids reached this player's client.
+    ledger({ t: now, kind: 'delivered', a: m.playerId, d: { ids: m.ids } });
+    return;
+  }
   if (m.t === 'login') {
     try {
       let player = game.findByUid(m.uid);
@@ -543,6 +567,7 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
             q: ++game.world.walSeq,
             t: now,
             u: { uid: m.uid, email: m.email, name: m.name },
+            r: RULES_VERSION,
           });
         } catch (walErr) {
           console.error('[FATAL] WAL append failed after player creation — stopping:', walErr);
@@ -603,8 +628,9 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
       const prior = actDedup.get(dedupKey);
       if (prior && prior.pending) {
         // A concurrent duplicate must NOT double-apply and must not lie about
-        // the outcome — the first submission is still executing.
-        gw.send({ t: 'actRes', reqId: m.reqId, ok: false, error: 'That action is still being processed — wait for its result.' } satisfies SimToGw);
+        // the outcome — the first submission is still executing. IN_FLIGHT is
+        // a protocol token: clients treat it as "keep waiting", never final.
+        gw.send({ t: 'actRes', reqId: m.reqId, ok: false, error: 'IN_FLIGHT' } satisfies SimToGw);
         return;
       }
       if (prior) {
@@ -634,7 +660,7 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
           if (route !== undefined) hint = { ...q, route };
         }
       }
-      const applyNow = Date.now();
+      const applyNow = simTime();
       const player = game.world.players[m.playerId];
       if (!player) throw new Error('Unknown player.');
       player.stats.lastSeenAt = applyNow;
@@ -646,7 +672,7 @@ async function handleGwMessage(gw: ChildProcess, gwIndex: number, m: GwToSim) {
       // (recovery replays the intact WAL; the unjournaled action is simply
       // never acked, which keeps the contract honest).
       try {
-        await wal.append({ k: 'act', q: ++game.world.walSeq, t: applyNow, p: m.playerId, m: m.msg });
+        await wal.append({ k: 'act', q: ++game.world.walSeq, t: applyNow, p: m.playerId, m: m.msg, r: RULES_VERSION });
       } catch (walErr) {
         console.error('[FATAL] WAL append failed after mutation — stopping to protect consistency:', walErr);
         process.exit(1);
@@ -730,6 +756,30 @@ const gwRss = new Map<number, number>();
 const STATS_PORT = Number(process.env.STATS_PORT ?? PORT + 1);
 http
   .createServer((req, res) => {
+    // Logical-clock control: POST /advance {"ms": N} steps the sim exactly N
+    // logical milliseconds (in TICK_MS slices so due events fire in order),
+    // then publishes once. The response carries the new logical now.
+    if (LOGICAL && req.method === 'POST' && req.url === '/advance') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        try {
+          const ms = Math.max(0, Number(JSON.parse(body || '{}').ms ?? 0));
+          const end = simNow + ms;
+          while (simNow < end) {
+            simNow = Math.min(simNow + TICK_MS, end);
+            game.tick(simNow);
+          }
+          publish(simNow);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ now: simNow }));
+        } catch (err) {
+          res.writeHead(400);
+          res.end(String(err));
+        }
+      });
+      return;
+    }
     if (req.url !== '/stats') {
       res.writeHead(404);
       return res.end();
@@ -771,15 +821,17 @@ const record = (arr: number[], v: number) => {
   if (arr.length > 1200) arr.splice(0, arr.length - 1200);
 };
 
-setInterval(() => {
-  const t0 = performance.now();
-  game.tick(Date.now());
-  record(tickDurations, performance.now() - t0);
-}, TICK_MS);
+if (!LOGICAL) {
+  setInterval(() => {
+    const t0 = performance.now();
+    game.tick(Date.now());
+    record(tickDurations, performance.now() - t0);
+  }, TICK_MS);
 
-setInterval(() => publish(Date.now()), BROADCAST_MS);
+  setInterval(() => publish(Date.now()), BROADCAST_MS);
 
-setInterval(() => saveWorld(game.world), SAVE_MS);
+  setInterval(() => saveWorld(game.world), SAVE_MS);
+}
 
 if (METRICS) {
   // Print over the recent window only (the arrays are shared with /stats,

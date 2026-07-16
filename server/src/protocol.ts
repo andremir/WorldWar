@@ -42,6 +42,9 @@ export type GwToSim =
   | { t: 'sessionEnd'; sid: string }
   // Exposure logging for the research ledger (what could this player see).
   | { t: 'viewLog'; sid: string; playerId: string; view: { minLat: number; minLng: number; maxLat: number; maxLng: number } | null }
+  // Exact exposure: entity ids delivered to this session for the FIRST time
+  // (per cache lifetime) — the raw edges information diffusion runs on.
+  | { t: 'exposure'; playerId: string; ids: string[] }
   | { t: 'act'; reqId: number; sid: string; playerId: string; msg: ClientMsg }
   | { t: 'leaderboard'; reqId: number; playerId: string }
   | { t: 'adminStats'; reqId: number; email: string | null };

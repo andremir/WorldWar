@@ -29,6 +29,9 @@ export interface WalEntry {
   m?: unknown;
   /** New player identity ('newp'). */
   u?: { uid: string; email: string | null; name: string };
+  /** RULES_VERSION that executed this entry — replaying under different
+   * rules produces a DIFFERENT world, so recovery refuses on mismatch. */
+  r?: number;
 }
 
 export class Wal {
@@ -97,22 +100,45 @@ export class Wal {
     }
   }
 
-  /** All entries with seq > afterSeq, in order (reads .prev then current). */
+  /** All entries with seq > afterSeq, in order (reads .prev then current).
+   * Fail-closed: only the FINAL line of the newest file may be torn (crash
+   * mid-append); malformed interior records mean real corruption, and gaps
+   * in the sequence mean lost history — both refuse recovery unless
+   * WAL_ALLOW_CORRUPT=1 (operator override for conscious data loss). */
   recover(afterSeq: number): WalEntry[] {
+    const allow = process.env.WAL_ALLOW_CORRUPT === '1';
     const out: WalEntry[] = [];
-    for (const f of [this.prevFile, this.file]) {
-      if (!existsSync(f)) continue;
-      for (const line of readFileSync(f, 'utf8').split('\n')) {
-        if (!line.trim()) continue;
+    const files = [this.prevFile, this.file].filter((f) => existsSync(f));
+    for (let fi = 0; fi < files.length; fi++) {
+      const lines = readFileSync(files[fi], 'utf8').split('\n');
+      for (let li = 0; li < lines.length; li++) {
+        if (!lines[li].trim()) continue;
         try {
-          const e = JSON.parse(line) as WalEntry;
+          const e = JSON.parse(lines[li]) as WalEntry;
           if (e.q > afterSeq) out.push(e);
         } catch {
-          // A torn final line from a crash mid-append is expected; skip it.
+          const isFinalLine = fi === files.length - 1 && lines.slice(li + 1).every((l) => !l.trim());
+          if (isFinalLine) continue; // torn tail from a crash — expected
+          const msg = `WAL corruption: malformed interior record at ${files[fi]}:${li + 1}`;
+          if (!allow) {
+            console.error(`[FATAL] ${msg} — refusing to recover (WAL_ALLOW_CORRUPT=1 overrides).`);
+            process.exit(1);
+          }
+          console.warn(`${msg} (skipped under WAL_ALLOW_CORRUPT=1)`);
         }
       }
     }
     out.sort((a, b) => a.q - b.q);
+    // Sequence continuity: a gap means entries were lost between snapshots.
+    for (let i = 1; i < out.length; i++) {
+      if (out[i].q === out[i - 1].q + 1 || out[i].q === out[i - 1].q) continue;
+      const msg = `WAL gap: seq ${out[i - 1].q} → ${out[i].q}`;
+      if (!allow) {
+        console.error(`[FATAL] ${msg} — refusing to recover (WAL_ALLOW_CORRUPT=1 overrides).`);
+        process.exit(1);
+      }
+      console.warn(`${msg} (continuing under WAL_ALLOW_CORRUPT=1)`);
+    }
     return out;
   }
 }

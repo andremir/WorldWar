@@ -8,6 +8,9 @@ export class Net {
   private ws: WebSocket | null = null;
   private queue: ClientMsg[] = [];
   private reconnectDelay = 500;
+  /** Mutations sent but not yet acked — re-sent with the SAME id after a
+   * reconnect (the server's dedup makes that exactly-once). */
+  private unacked = new Map<string, ClientMsg>();
 
   constructor(
     private onMessage: Handler,
@@ -23,7 +26,16 @@ export class Net {
     };
     this.ws.onmessage = (ev) => {
       try {
-        this.onMessage(JSON.parse(ev.data) as ServerMsg);
+        const msg = JSON.parse(ev.data) as ServerMsg;
+        if (msg.type === 'ack' && !(msg.ok === false && msg.error === 'IN_FLIGHT')) {
+          this.unacked.delete(msg.aid);
+        }
+        // Retry unresolved mutations only once the session is authenticated
+        // again — same ids, so the server dedups anything that already ran.
+        if (msg.type === 'welcome' && this.unacked.size && this.ws?.readyState === WebSocket.OPEN) {
+          for (const m of this.unacked.values()) this.ws.send(JSON.stringify(m));
+        }
+        this.onMessage(msg);
       } catch {
         /* ignore malformed frames */
       }
@@ -44,6 +56,7 @@ export class Net {
     // ack (ok or error) correlates exactly — same contract the agents use.
     const MUTATIONS_EXEMPT = new Set(['auth', 'view', 'leaderboard', 'adminStats']);
     const out = MUTATIONS_EXEMPT.has(msg.type) ? msg : { ...msg, aid: `w${this.aidScope}-${++this.aidSeq}` };
+    if (out.aid) this.unacked.set(out.aid, out);
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(out));
     } else {
