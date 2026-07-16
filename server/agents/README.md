@@ -211,6 +211,16 @@ decorative, the arena is the measurement. Full stack: masked training =
 masked inference, logical time, asset-aware fitness, paired CIs, stamped
 seeds/brain/rules provenance.
 
+**MULTI-SEED championship (2026-07-16, 5 independently trained seeds ×
+300 eps, obs v2 with social/market macros, deterministic arenas):** the DQN
+places **top-2 in all five seeds — ranks [1, 1, 2, 2, 2]** — with cross-seed
+Elo 1295 ± 126 (95% CI) and score 367.9 ± 24.7. In two of five seeds the
+learned agent beat the trader outright (16 and 14 wins of 30). One seed is
+an anecdote; five say: RL reliably reaches the top tier of this game, and
+whether it edges the best scripted strategy depends on the training draw.
+Summary: agents/results/multiseed-summary.json (per-seed brains carry full
+training provenance).
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?
