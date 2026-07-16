@@ -195,6 +195,22 @@ remains last at this 40-step horizon — the qualitative conclusion held up
 under corrected measurement, with a smaller margin. Longer-horizon runs are
 the open question.
 
+**DETERMINISTIC championship (2026-07-16, logical clock + asset-aware
+fitness + full provenance — the citable one):** trader retakes clear first;
+the DQN is a clear second; and for the first time EVERY adjacent rank is
+separable by paired 95% CI: **trader 1360 (384.9 ±9.1, 15 wins) > dqn 1276
+(334.5 ±32.9, 11 wins; Δ50.4 ±39.4) > goal-ladder 1128 > farmer 907 >
+turtle 831 > warlord 497**. Notable: the earlier wall-clock "DQN tied for
+first" did not survive the cleaner harness — deterministic episodes with
+varied seeds expose higher DQN variance (±32.9). Queued-investment
+accounting also flipped farmer above turtle (active builders were being
+under-counted). The 5-episode training eval read -1% vs random (n=5 noise;
+the random baseline also gained from asset-aware scoring) while the
+30-episode arena shows the trained net's real strength — small-n evals are
+decorative, the arena is the measurement. Full stack: masked training =
+masked inference, logical time, asset-aware fitness, paired CIs, stamped
+seeds/brain/rules provenance.
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?
