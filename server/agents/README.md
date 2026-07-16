@@ -155,14 +155,10 @@ corrected agent scores 300–321 with per-episode variation and wins 7
 episodes outright — masked learning didn't just move the number, it
 produced a qualitatively different (adaptive) policy. RL now beats every
 scripted persona except the trader's compounding routes.
-after 12× more training (300 eps, idle rate 9.3%, eval +24% vs random), the
-DQN places **mid-table**: trader 1452 (26 wins) > goal-ladder 1167 (4 wins) >
-turtle 1023 > **dqn:trained 947** > farmer 898 > warlord 511 — turtle vs DQN
-statistically inseparable. Caveat that matters: the DQN scored 130.8 ±0.1 —
-*the same score every episode*. The greedy policy plays one memorized build
-order regardless of opponents (deterministic net, near-identical opening
-observations). It learned a solid economic opening but zero adaptation; it
-beats scripted farmer/warlord and cannot touch trader's compounding routes.
+
+*Invalid run, for the record only:* trader 1452 > goal-ladder 1167 >
+turtle 1023 > dqn 947 (constant 130.8 every episode — one memorized build
+order) > farmer 898 > warlord 511.
 Next levers: reward shaping toward trade routes, longer horizons, opponent
 randomization during training, or ε>0 at evaluation to break determinism.
 

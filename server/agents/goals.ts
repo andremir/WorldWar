@@ -156,7 +156,7 @@ export function goalProgress(obs: Observation, gs: GoalState): number {
     case 'hegemon':
       return goalDone(obs, gs) ? 1 : Math.min(0.9, obs.me.cities.length / 5);
     case 'pacifist':
-      return Math.min(1, (Date.now() - gs.assignedAt) / g.holdMs);
+      return Math.min(1, (obs.now - gs.assignedAt) / g.holdMs);
     case 'region': {
       if (!g.region) return 0;
       const { total, mine } = regionCensus(obs, g.region);
@@ -169,7 +169,7 @@ export function goalProgress(obs: Observation, gs: GoalState): number {
 export function pacifistDone(obs: Observation, gs: GoalState, mem: Memory): boolean {
   if (gs.goal.kind !== 'pacifist') return false;
   if (mem.everAttacked) return false;
-  if (Date.now() - gs.assignedAt < gs.goal.holdMs) return false;
+  if (obs.now - gs.assignedAt < gs.goal.holdMs) return false;
   const truces = obs.me.diplo.relations.filter((r) => r.truceUntil > obs.now).length;
   return truces >= 1;
 }
@@ -320,14 +320,14 @@ export function goalDecide(obs: Observation, rng: Rng, mem: Memory, gs: GoalStat
       if (!mark) return farmer(obs, rng, mem);
       const demandedAt = mem[`demandedAt:${mark.ownerId}`] as number | undefined;
       if (demandedAt === undefined) {
-        mem[`demandedAt:${mark.ownerId}`] = Date.now();
+        mem[`demandedAt:${mark.ownerId}`] = obs.now;
         return { type: 'diplo', toPlayerId: mark.ownerId, kind: 'tribute', cargo: { gold: 60 }, durationHrs: 120 };
       }
-      // Demand ignored/rejected for 60s of real time → punitive raid, then re-demand.
+      // Demand ignored/rejected for 60s of SERVER time (works under the logical clock too) → punitive raid, then re-demand.
       const paying = obs.me.diplo.relations.some(
         (r) => r.playerId === mark.ownerId && r.tribute && r.tribute.payerId === mark.ownerId,
       );
-      if (!paying && Date.now() - demandedAt > 60_000 && garrison(obs) >= 8) {
+      if (!paying && obs.now - demandedAt > 60_000 && garrison(obs) >= 8) {
         delete mem[`demandedAt:${mark.ownerId}`];
         mem.everAttacked = true;
         return {

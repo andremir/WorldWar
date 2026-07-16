@@ -451,12 +451,15 @@ export function personaPolicy(name: PersonaName, seed: number): Policy {
 export function goalPolicy(seed: number): Policy {
   const rng = mulberry(seed);
   const mem: Memory = {};
-  let gs: GoalState = { goal: assignGoal(rng), assignedAt: Date.now(), completedAt: null, opportunist: rng() < 0.5 };
+  let gs: GoalState = { goal: assignGoal(rng), assignedAt: 0, completedAt: null, opportunist: rng() < 0.5 };
   return withTrajectory({
     name: 'goals:ladder',
     decide(obs) {
+      // Goal clocks run on SERVER time (obs.now) so holding periods behave
+      // identically under wall-clock and logical-clock episodes.
+      if (gs.assignedAt === 0) gs.assignedAt = obs.now;
       if (goalDone(obs, gs) || pacifistDone(obs, gs, mem)) {
-        gs = { goal: nextGoal(gs.goal, rng), assignedAt: Date.now(), completedAt: null, opportunist: gs.opportunist };
+        gs = { goal: nextGoal(gs.goal, rng), assignedAt: obs.now, completedAt: null, opportunist: gs.opportunist };
       }
       return goalDecide(obs, rng, mem, gs);
     },

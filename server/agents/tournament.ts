@@ -33,7 +33,7 @@ const allEpisodes: Record<string, unknown>[] = [];
 
 console.log(`tournament: ${EPISODES} episodes × ${STEPS} steps — lineup: ${LINEUP.join(', ')}`);
 for (let ep = 0; ep < EPISODES; ep++) {
-  const env = new WorldWarEnv({ players: LINEUP.length, maxSteps: STEPS });
+  const env = new WorldWarEnv({ players: LINEUP.length, maxSteps: STEPS, logical: true, preserveArtifacts: true });
   const runId = await mlflow.startRun('worldwar-tournament', `episode-${ep}`, {
     lineup: LINEUP.join(','),
     steps: STEPS,

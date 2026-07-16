@@ -84,7 +84,7 @@ async function main() {
     // relative to other genomes, not to scripted bots).
     for (let g = 0; g < population.length; g += SEATS) {
       const group = population.slice(g, g + SEATS);
-      const env = new WorldWarEnv({ players: group.length, maxSteps: STEPS, epochMs: 900 });
+      const env = new WorldWarEnv({ players: group.length, maxSteps: STEPS, epochMs: 900, logical: true });
       const policies = group.map((m, i) => genomePolicy(m.genome, 0x9e0 + gen * 971 + g + i));
       let obs = await env.reset();
       for (;;) {

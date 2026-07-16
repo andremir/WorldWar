@@ -46,7 +46,7 @@ const out = (o: unknown) => process.stdout.write(JSON.stringify(o) + '\n');
 async function reset() {
   if (env) await env.close();
   episode++;
-  env = new WorldWarEnv({ players: 1 + OPPONENTS.length, maxSteps: STEPS, epochMs: EPOCH_MS, gameSpeed: SPEED });
+  env = new WorldWarEnv({ players: 1 + OPPONENTS.length, maxSteps: STEPS, epochMs: EPOCH_MS, gameSpeed: SPEED, logical: true });
   opponents = OPPONENTS.map((s, i) => makeOpponent(s, 0xbeef + episode * 97 + i));
   learnerRng = mulberry(0x1ea51 + episode);
   learnerMem = {};

@@ -79,6 +79,10 @@ const runId = await mlflow.startRun('worldwar-arena', `arena-${lineup.length}way
   steps: STEPS,
   obsDim: OBS_DIM,
   nMacros: N_MACROS,
+  logical: 'true',
+  seedBase: '0xa11ce',
+  brain: BRAIN_FILE || 'none',
+  genome: GENOME_FILE || 'none',
   ...metaParams(META),
 });
 
@@ -96,7 +100,7 @@ for (let ep = 0; ep < EPISODES; ep++) {
   // Rotate seats so no paradigm owns a lucky spawn.
   const seats = lineup.map((_, i) => lineup[(i + ep) % lineup.length]);
   const policies = seats.map((spec, i) => makePolicy(spec, 0xa11ce + ep * 131 + i));
-  const env = new WorldWarEnv({ players: seats.length, maxSteps: STEPS });
+  const env = new WorldWarEnv({ players: seats.length, maxSteps: STEPS, logical: true });
   let obs = await env.reset();
   for (;;) {
     const actions = await Promise.all(policies.map((p, i) => p.decide(obs[i])));
@@ -200,7 +204,20 @@ const outFile = join(outDir, `arena-${new Date().toISOString().replace(/[:.]/g, 
 writeFileSync(
   outFile,
   JSON.stringify(
-    { meta: META, preliminary: PRELIM, lineup, episodes: EPISODES, steps: STEPS, board, paired: pairedTable, episodeRows },
+    {
+      meta: META,
+      preliminary: PRELIM,
+      lineup,
+      episodes: EPISODES,
+      steps: STEPS,
+      logical: true,
+      seedBase: '0xa11ce',
+      brain: BRAIN_FILE || null,
+      genome: GENOME_FILE || null,
+      board,
+      paired: pairedTable,
+      episodeRows,
+    },
     null,
     2,
   ),

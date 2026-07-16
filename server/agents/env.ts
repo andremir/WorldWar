@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ClientMsg } from '../../shared/types.ts';
+import { buildingCost, SHIP_COST, UNITS } from '../src/defs.ts';
 import { AgentClient, type Observation } from './client.ts';
 import { encodeObs } from './policy.ts';
 import { r3, trajEnabled, trajRecord } from './trajlog.ts';
@@ -63,6 +64,9 @@ export interface EnvOptions {
   rewardWeights?: Partial<RewardWeights>;
   /** Auto-found spread-out capitals on reset so episodes start comparable. */
   autoFound?: boolean;
+  /** Keep the episode directory (world snapshot + WAL) after close() so the
+   * episode can be exported as a dataset (export-episode.mjs). */
+  preserveArtifacts?: boolean;
 }
 
 /** Deterministic, far-apart capital sites (all land). */
@@ -98,6 +102,7 @@ export class WorldWarEnv {
   /** Logical-clock mode: the server only advances via explicit /advance —
    * observations no longer depend on OS timers or publication phase. */
   readonly logical: boolean;
+  readonly preserveArtifacts: boolean;
   private clients: AgentClient[] = [];
   private lastScores: number[] = [];
   private steps = 0;
@@ -114,12 +119,16 @@ export class WorldWarEnv {
     this.port = this.portPinned ?? 0; // real port leased in reset()
     this.autoFound = opts.autoFound ?? true;
     this.logical = opts.logical ?? false;
+    this.preserveArtifacts = opts.preserveArtifacts ?? false;
   }
 
-  /** CONSERVED net worth: assets keep their value while in motion. Without
-   * the in-flight terms, dispatching an army or posting a market order reads
-   * as instant wealth destruction — which structurally rewards turtling and
-   * fabricates "war doesn't pay" (review finding, 2026-07-16). */
+  /** ASSET-AWARE net worth: assets keep their value while in motion or in
+   * queues. Counts city stock, garrisons, buildings, ships (home, transit,
+   * under construction), outposts + their stock, armies in flight (+loot),
+   * caravan cargo/escorts, market escrow, and resources paid into build/
+   * training queues. Known residual: road capital is not priced. Without
+   * these terms, dispatch/investment reads as destruction — which rewards
+   * turtling and fabricates "war doesn't pay" (review findings, 2026-07-16). */
   score(obs: Observation): number {
     const w = this.weights;
     let s = 0;
@@ -131,7 +140,28 @@ export class WorldWarEnv {
       s += Object.values(c.buildings).reduce((x, lv) => x + lv, 0) * w.buildings;
       s += c.merchantShips * w.units;
     }
-    s += obs.world.nodes.filter((n) => n.outpost?.ownerId === obs.playerId).length * w.outposts;
+    for (const n of obs.world.nodes) {
+      if (n.outpost?.ownerId !== obs.playerId) continue;
+      s += w.outposts;
+      // Harvested goods sitting at the outpost are owned wealth in transit.
+      s += n.outpost.stock * w.resources;
+    }
+    // Queued investments: resources already PAID into upgrades, training and
+    // shipbuilding still exist as value — finishing a queue must not read as
+    // wealth appearing from nowhere, nor starting one as destruction.
+    for (const c of obs.me.cities) {
+      if (c.buildQueue) {
+        const cost = buildingCost(c.buildQueue.building, c.buildQueue.toLevel);
+        s += (cost.food + cost.wood + cost.stone + cost.gold) * w.resources;
+      }
+      for (const job of c.trainQueue) {
+        const u = UNITS[job.unit].cost;
+        s += (u.food + u.wood + u.stone + u.gold) * job.count * w.resources;
+      }
+      if (c.shipBuild) {
+        s += (SHIP_COST.food + SHIP_COST.wood + SHIP_COST.stone + SHIP_COST.gold) * c.shipBuild.count * w.resources;
+      }
+    }
     // Armies in flight: the units still exist, and so does their loot.
     for (const a of obs.world.armies) {
       if (a.ownerId !== obs.playerId || !a.units) continue;
@@ -219,7 +249,6 @@ export class WorldWarEnv {
       if (this.logical) {
         // Publish the founded world so first observations are complete.
         await this.advance(0);
-        await new Promise((r) => setTimeout(r, 60));
       } else {
         await new Promise((r) => setTimeout(r, 500));
       }
@@ -242,10 +271,9 @@ export class WorldWarEnv {
     const results = await Promise.all(actions.map((a, i) => (a ? this.clients[i].act(a) : Promise.resolve(null))));
     const rejected = results.map((r) => (r ? !r.ok : false));
     if (this.logical) {
-      // Deterministic epoch: the sim advances exactly epochMs and publishes
-      // once; a short drain lets the push reach the clients.
+      // Deterministic epoch: the sim advances exactly epochMs; advance() is a
+      // barrier that returns only after every client holds the new state.
       await this.advance(this.epochMs);
-      await new Promise((r) => setTimeout(r, 60));
     } else {
       await new Promise((r) => setTimeout(r, this.epochMs));
     }
@@ -288,13 +316,21 @@ export class WorldWarEnv {
     return this.clients.map((c) => this.score(c.observe()));
   }
 
-  /** Logical mode: step the child sim exactly `ms` and publish once. */
+  /** Logical mode: step the child sim exactly `ms`, publish once, and BLOCK
+   * until every client has received a state stamped with the new logical now
+   * — a real barrier, not a sleep, so observations are phase-independent. */
   private async advance(ms: number) {
-    await fetch(`http://127.0.0.1:${this.port + 1}/advance`, {
+    const res = await fetch(`http://127.0.0.1:${this.port + 1}/advance`, {
       method: 'POST',
       body: JSON.stringify({ ms }),
       signal: AbortSignal.timeout(30_000),
     });
+    const { now } = (await res.json()) as { now: number };
+    const deadline = Date.now() + 10_000;
+    while (this.clients.some((c) => c.lastNow < now)) {
+      if (Date.now() > deadline) throw new Error('publication barrier timed out');
+      await new Promise((r) => setTimeout(r, 5));
+    }
   }
 
   async close() {
@@ -308,8 +344,9 @@ export class WorldWarEnv {
       if (!srv.killed) srv.kill('SIGKILL');
     }
     // Throwaway worlds are throwaway: reap the episode directory (a long
-    // study leaks thousands of them otherwise).
-    if (this.episodeDir) {
+    // study leaks thousands of them otherwise) — unless the caller wants the
+    // world/WAL kept as an exportable dataset.
+    if (this.episodeDir && !this.preserveArtifacts) {
       try {
         rmSync(this.episodeDir, { recursive: true, force: true });
       } catch {
