@@ -142,8 +142,19 @@ says build economy, not soldiers.
 **[INVALIDATED — do not cite]** a review found the Bellman target maximized
 over illegal actions (no next-state mask in the replay buffer) and arena
 inference ran unmasked while training was masked — training and evaluation
-used different policies. Both fixed; retrain + rerun in progress. Original
-(invalid) numbers kept below for the record:
+used different policies. Original (invalid) numbers kept below for the record.
+
+**CORRECTED championship (2026-07-16, masked training + masked inference,
+paired-CI arena):** the properly trained DQN places **second of six**:
+trader 1368 (322.0 ±12.2, 17 wins) > **dqn 1274 (308.6 ±3.2, 7 wins)** >
+goal-ladder 1084 > turtle 946 > farmer 826 > warlord 502. Every adjacent
+rank separable by paired 95% CI, including trader > dqn (Δ13.4 ±12.5 —
+barely). Training eval improved to +39% over random (was +24%), idle rate
+7.4%. The invalid run's agent scored a CONSTANT 130.8 every episode; the
+corrected agent scores 300–321 with per-episode variation and wins 7
+episodes outright — masked learning didn't just move the number, it
+produced a qualitatively different (adaptive) policy. RL now beats every
+scripted persona except the trader's compounding routes.
 after 12× more training (300 eps, idle rate 9.3%, eval +24% vs random), the
 DQN places **mid-table**: trader 1452 (26 wins) > goal-ladder 1167 (4 wins) >
 turtle 1023 > **dqn:trained 947** > farmer 898 > warlord 511 — turtle vs DQN
