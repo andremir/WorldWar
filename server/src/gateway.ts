@@ -95,7 +95,25 @@ const mirror = {
   armyHash: new Map<string, number>(),
   caravanHash: new Map<string, number>(),
   roadsHash: 0,
+  // Path bounding boxes, computed once per pub: per-session filtering rejects
+  // an off-view mover in 4 comparisons instead of walking its whole path.
+  armyBbox: new Map<string, [number, number, number, number]>(),
+  caravanBbox: new Map<string, [number, number, number, number]>(),
 };
+
+function pathBbox(points: { lat: number; lng: number }[]): [number, number, number, number] {
+  let minLat = Infinity, minLng = Infinity, maxLat = -Infinity, maxLng = -Infinity;
+  for (const p of points) {
+    if (p.lat < minLat) minLat = p.lat;
+    if (p.lat > maxLat) maxLat = p.lat;
+    if (p.lng < minLng) minLng = p.lng;
+    if (p.lng > maxLng) maxLng = p.lng;
+  }
+  return [minLat, minLng, maxLat, maxLng];
+}
+
+const bboxHits = (b: [number, number, number, number] | undefined, v: Viewport): boolean =>
+  !b || (b[2] >= v.minLat && b[0] <= v.maxLat && b[3] >= v.minLng && b[1] <= v.maxLng);
 
 function applyPub(pub: Pub) {
   mirror.now = pub.now;
@@ -130,9 +148,17 @@ function applyPub(pub: Pub) {
     }
   }
   mirror.armyHash = new Map();
-  for (const a of pub.world.armies) mirror.armyHash.set(a.id, hashView(a));
+  mirror.armyBbox = new Map();
+  for (const a of pub.world.armies) {
+    mirror.armyHash.set(a.id, hashView(a));
+    mirror.armyBbox.set(a.id, pathBbox(a.path));
+  }
   mirror.caravanHash = new Map();
-  for (const v of pub.world.caravans) mirror.caravanHash.set(v.id, hashView(v));
+  mirror.caravanBbox = new Map();
+  for (const v of pub.world.caravans) {
+    mirror.caravanHash.set(v.id, hashView(v));
+    mirror.caravanBbox.set(v.id, pathBbox(v.path));
+  }
   mirror.roadsHash = hashView(pub.world.roads);
   for (const s of sessions) {
     if (!s.playerId) continue;
@@ -258,11 +284,15 @@ function buildState(session: Session, now: number, includeRoads = true): StateMs
   }
   const armies: ArmyView[] = [];
   for (const a of mirror.armies.values()) {
-    if (!v || a.ownerId === pid || pathInView(a.path, v)) armies.push(maskArmy(a, pid));
+    if (!v || a.ownerId === pid || (bboxHits(mirror.armyBbox.get(a.id), v) && pathInView(a.path, v))) {
+      armies.push(maskArmy(a, pid));
+    }
   }
   const caravans: CaravanView[] = [];
   for (const c of mirror.caravans.values()) {
-    if (!v || c.ownerId === pid || pathInView(c.path, v)) caravans.push(maskCaravan(c, pid));
+    if (!v || c.ownerId === pid || (bboxHits(mirror.caravanBbox.get(c.id), v) && pathInView(c.path, v))) {
+      caravans.push(maskCaravan(c, pid));
+    }
   }
   // Road filtering runs only when the global road set changed (or on full
   // snapshots) — the viewport is fixed for a cache's lifetime, so unchanged
@@ -468,10 +498,12 @@ async function handleMessage(session: Session, msg: ClientMsg) {
     for (const a of res.own.armies) {
       mirror.armies.set(a.id, a);
       mirror.armyHash.set(a.id, hashView(a));
+      mirror.armyBbox.set(a.id, pathBbox(a.path));
     }
     for (const v of res.own.caravans) {
       mirror.caravans.set(v.id, v);
       mirror.caravanHash.set(v.id, hashView(v));
+      mirror.caravanBbox.set(v.id, pathBbox(v.path));
     }
   }
   if (res.roads) {
