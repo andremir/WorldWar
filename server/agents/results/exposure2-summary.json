@@ -1,0 +1,69 @@
+{
+  "n_treated": 200,
+  "n_control": 200,
+  "outcomes": {
+    "battle": {
+      "treated_rate": 0.0,
+      "control_rate": 0.0,
+      "z": 0.0,
+      "treated_mean": 0.0,
+      "control_mean": 0.0
+    },
+    "attacks_tried": {
+      "treated_rate": 0.0,
+      "control_rate": 0.0,
+      "z": 0.0,
+      "treated_mean": 0.0,
+      "control_mean": 0.0
+    },
+    "outposts": {
+      "treated_rate": 0.295,
+      "control_rate": 0.32,
+      "z": -0.5417607775592039,
+      "treated_mean": 0.32,
+      "control_mean": 0.38
+    },
+    "diplo_propose": {
+      "treated_rate": 0.175,
+      "control_rate": 0.03,
+      "z": 4.78067082179398,
+      "treated_mean": 0.175,
+      "control_mean": 0.03
+    },
+    "trades": {
+      "treated_rate": 0.0,
+      "control_rate": 0.0,
+      "z": 0.0,
+      "treated_mean": 0.0,
+      "control_mean": 0.0
+    },
+    "orders": {
+      "treated_rate": 0.0,
+      "control_rate": 0.0,
+      "z": 0.0,
+      "treated_mean": 0.0,
+      "control_mean": 0.0
+    },
+    "al_create": {
+      "treated_rate": 0.855,
+      "control_rate": 0.845,
+      "z": 0.28005601680560216,
+      "treated_mean": 0.855,
+      "control_mean": 0.845
+    },
+    "al_join": {
+      "treated_rate": 0.0,
+      "control_rate": 0.0,
+      "z": 0.0,
+      "treated_mean": 0.0,
+      "control_mean": 0.0
+    },
+    "alliance": {
+      "treated_rate": 0.855,
+      "control_rate": 0.845,
+      "z": 0.28005601680560216,
+      "treated_mean": 0.855,
+      "control_mean": 0.845
+    }
+  }
+}

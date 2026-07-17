@@ -234,6 +234,21 @@ information-SENSITIVE agents (learners whose obs includes the price/social
 features, or LLM strategists). Artifacts: exposure-experiment-summary.json,
 exposure-run.json (assignments), exposure-ledger.jsonl (309k events).
 
+**Exposure experiment #2 (2026-07-17, randomized, n=400 trained DQN agents):**
+the follow-up the #1 null demanded — same 12° vs 4° viewport intervention,
+but on information-SENSITIVE agents. **Result: a large causal effect exactly
+where the mechanism predicts one.** Diplomatic contact: treated 17.5% vs
+control 3.0% (z = 4.78, p < 1e-5) — the tribute-demand macro targets rivals
+up to 2,500 km away, which a 4° window hides and a 12° window reveals.
+Clean nulls where predicted: outpost claims (targets within 550 km are
+visible to BOTH arms; z = -0.54) and alliance creation (saturated at ~85%
+in both arms). Battles and market orders floored at zero for this brain in
+this population — untestable here, noted honestly. Together with #1: in this
+world, information exposure causes behavior only through agents whose
+decision rules consume distant state — scripted locals ignore it, learned
+agents convert it into diplomacy. Artifacts: exposure2-summary.json,
+exposure2-run.json, exposure2-ledger.jsonl.
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?
