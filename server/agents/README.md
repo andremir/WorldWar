@@ -265,22 +265,36 @@ the mechanistic saturation point. Zero battles in any arm of any experiment
 — both champion seeds are pure social-economic players. Artifacts:
 exposure{3,4}-{run,summary}.json + ledgers.
 
-**Exposure experiment #5 (2026-07-17): LLM strategists — well-powered null.**
-The other information-sensitive population: `swarm.ts --mode llm` puts a Haiku
-4.5 strategist (claude-haiku-4-5) on the same viewport-treatment harness — the
-model picks a stance (expand/trade/raid/defend) every ~90 s real; the persona
-executors run it fast. A 60-agent pilot hinted at a *negative* effect (diplomacy
-16% treated vs 34% control, z = −1.58, p = 0.11), but at full 200/200 power it
-collapsed to a clean null: **diplo_propose 24.5% vs 25.5% (z = −0.23, p = 0.82)**,
-alliances zero in both arms, battles negligible. So Haiku does **not** convert a
-wider viewport into more diplomacy — even though treated agents' prompts literally
-carried more rival cities, the model's stance distribution didn't shift, and the
-per-rival diplomacy rate equalized across arms. This is the LLM analogue of #1's
-scripted-policy null: exposure moves behavior only through policies that actually
-consume distant state (the trained DQN, z = +4.78), and a coarse-stance LLM
-prompt is not such a policy here. Cost ≈ $3 total (~3.6k Haiku calls). New tools:
+**Exposure experiment #5 (2026-07-17): LLM strategists — PRELIMINARY, no
+detected effect.** `swarm.ts --mode llm` puts a Haiku 4.5 strategist
+(claude-haiku-4-5) on the viewport-treatment harness — the model picks a coarse
+stance (expand/trade/raid/defend) every ~90 s real; scripted persona executors
+run it fast. A 60-agent pilot pointed *negative* (diplomacy 16% vs 34%,
+z = −1.58) but that was underpowered and confounded (the cautious persona landed
+3 treated vs 13 control). The full one-world run (200 treated / 200 control)
+showed **no detectable difference in whether an agent ever proposed diplomacy:
+24.5% vs 25.5%, risk-diff −1.0 pt, 95% CI [−9.5, +7.5], z = −0.23** — real trades
+(market_trade) 13% vs 17.5% (n.s.), alliances and battles near-zero in both arms.
+
+What this does and does NOT show. It argues against another DQN-sized
++14.5-pt diplomacy effect surviving *this* setup. It does **not** establish a
+true null or measure Haiku generally, for four reasons, all open: (1) all 400
+agents share ONE world and interfere (proposals, wars, prices), so the p-value
+is a within-world descriptive contrast, not a networked-system test — "no
+detected effect" ≠ equivalence; (2) this tests the coarse **adapter**, not the
+model — the LLM's chosen targetPlayerId is discarded (swarm calls
+EXECUTORS[stance] directly; targeting lives only in Strategist.step), so the
+channel where distant information would matter most never reaches the outcome;
+(3) the viewport is applied only after an agent founds a city, so the first
+decision(s) run on the default full-world view; (4) the run logged no stance
+distributions, prompt rival-counts, tokens, or errors, so no mechanism claim is
+supported and the ≈$3 / ~3.6k-call figure is an unverified estimate. Treatment
+was also not blocked by persona/spawn. Provenance gap: the run.json records
+commit 29ed65c, but --mode llm was uncommitted at run time and landed later as
+f80b099. See exposure6 for the corrected multi-world design. New tools:
 `--mode llm` in swarm.ts, `analyze-exposure.mjs` (validated — reproduces #2's
-z = 4.78 exactly). Artifacts: exposure5-{ledger,summary}.json,
+diplo z = 4.78 exactly; measures diplo/alliance/trades/battle only, the real
+research-ledger kinds). Artifacts: exposure5-{ledger,summary}.json,
 exposure5-pilot-{ledger,summary}.json, swarm-*.json run files.
 
 ## Research ideas this unlocks

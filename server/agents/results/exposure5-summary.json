@@ -1,40 +1,90 @@
 {
+  "design": "binary",
+  "provenance": {
+    "ledger_runs": [
+      "mrpb4djm-5026"
+    ],
+    "run_filter": "mrpb4djm-5026",
+    "warmup_sec": 0,
+    "events_dropped_by_warmup": 0,
+    "caveat": "One shared world → agents interfere (SUTVA violated). p-values are within-world descriptive contrasts, not networked-system tests. Non-significant ≠ equivalent."
+  },
   "n_treated": 200,
   "n_control": 200,
   "outcomes": {
-    "battle": {
-      "treated_rate": 0,
-      "control_rate": 0.005,
-      "z": -1.0012523486435176,
-      "p": 0.31670484471646043
-    },
-    "attacks_tried": {
-      "treated_rate": 0,
-      "control_rate": 0.005,
-      "z": -1.0012523486435176,
-      "p": 0.31670484471646043
-    },
-    "outposts": {
-      "treated_rate": 0,
-      "control_rate": 0,
-      "z": 0,
-      "p": 0.9999999989999999
-    },
     "diplo_propose": {
-      "treated_rate": 0.245,
-      "control_rate": 0.255,
+      "treated": {
+        "k": 49,
+        "n": 200,
+        "rate": 0.245
+      },
+      "control": {
+        "k": 51,
+        "n": 200,
+        "rate": 0.255
+      },
+      "risk_diff": -0.010000000000000009,
+      "risk_diff_ci95": [
+        -0.09486483134962329,
+        0.07486483134962327
+      ],
       "z": -0.23094010767585052,
       "p": 0.8173614221193457
     },
-    "trades": {
-      "treated_rate": 1,
-      "control_rate": 1,
+    "alliance": {
+      "treated": {
+        "k": 0,
+        "n": 200,
+        "rate": 0
+      },
+      "control": {
+        "k": 0,
+        "n": 200,
+        "rate": 0
+      },
+      "risk_diff": 0,
+      "risk_diff_ci95": [
+        0,
+        0
+      ],
       "z": 0,
       "p": 0.9999999989999999
     },
-    "alliance": {
-      "treated_rate": 0,
-      "control_rate": 0,
+    "trades": {
+      "treated": {
+        "k": 26,
+        "n": 200,
+        "rate": 0.13
+      },
+      "control": {
+        "k": 35,
+        "n": 200,
+        "rate": 0.175
+      },
+      "risk_diff": -0.044999999999999984,
+      "risk_diff_ci95": [
+        -0.11532481638795794,
+        0.02532481638795797
+      ],
+      "z": -1.2517215766920216,
+      "p": 0.2106714721912839
+    },
+    "battle": {
+      "treated": {
+        "k": 1,
+        "n": 200,
+        "rate": 0.005
+      },
+      "control": {
+        "k": 1,
+        "n": 200,
+        "rate": 0.005
+      },
+      "risk_diff": 0,
+      "risk_diff_ci95": [
+        -0.013824601260072567,
+        0.013824601260072567
+      ],
       "z": 0,
       "p": 0.9999999989999999
     }
