@@ -249,6 +249,22 @@ decision rules consume distant state — scripted locals ignore it, learned
 agents convert it into diplomacy. Artifacts: exposure2-summary.json,
 exposure2-run.json, exposure2-ledger.jsonl.
 
+**Exposure experiments #3-#4 (2026-07-17): replication + dose-response.**
+#3 replicated the design on the seed-44 brain and found a different
+personality entirely — near-universal diplomacy (88-92%) and trading (76-82%)
+where seed 33 had none — with the treatment effect emerging in its one
+non-saturated channel: **alliance participation 100% vs 90.5% (z = 4.47)**.
+#4 ran seed 33 across five viewport doses (2°/4°/8°/12°/16°, ~80 agents
+each): diplomatic contact rose **0% → 9.3% → 14.7% → 18.4%**, then
+saturated at 13.2% for 16° — trend z = 2.94 — plateauing exactly where the
+2,500 km demand radius is fully covered by the viewport, i.e., where more
+information stops adding targets. Together with #1-#2: information exposure
+causes social behavior in this world (a) only through agents whose policies
+consume it, (b) through seed-dependent channels, and (c) monotonically up to
+the mechanistic saturation point. Zero battles in any arm of any experiment
+— both champion seeds are pure social-economic players. Artifacts:
+exposure{3,4}-{run,summary}.json + ledgers.
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?
