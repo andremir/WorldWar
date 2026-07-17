@@ -11,7 +11,7 @@
  * A stage FAILS the gate when rtt p95 > 2000 ms or errors > 10% of actions.
  * Results: printed table + JSON in agents/results/ + MLflow when reachable.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AgentClient } from './client.ts';
@@ -19,7 +19,7 @@ import { DEFAULT_MIX, PERSONAS, personaFor, type Memory } from './personas.ts';
 import { assignGoal, goalDecide, goalDone, goalLabel, nextGoal, pacifistDone, REGIONS_NAMED, type GoalState } from './goals.ts';
 import { Mlflow } from './mlflow.ts';
 import { metaParams, runMeta } from './meta.ts';
-import { encodeObs } from './policy.ts';
+import { encodeObs, macroPolicy } from './policy.ts';
 import { r3, trajEnabled, trajRecord } from './trajlog.ts';
 
 const arg = (name: string, def: string) => {
@@ -30,7 +30,10 @@ const URL = arg('url', 'ws://localhost:3999');
 const RAMP = arg('ramp', '100,250,500').split(',').map(Number);
 const STAGE_S = Number(arg('stage', '45'));
 /** goals | instinct | mixed (half goal-driven, half instinct — the comparison study). */
-const MODE = arg('mode', 'mixed');
+const MODE = arg('mode', 'mixed'); // goals | instinct | mixed | brain
+// --mode brain: every agent runs a trained DQN (masked forward over the macro
+// menu) — the information-SENSITIVE population for exposure experiments.
+const BRAIN_FILE = arg('brain', 'agents/results/dqn-seed33.json');
 /** Distinct uid namespace per generator process, so several swarm processes
  * (e.g. sharded across cores/machines) never collide on player identities. */
 const UID_PREFIX = arg('uidPrefix', 'swarm');
@@ -60,6 +63,24 @@ const mulberry = (seed: number) => () => {
 };
 const treatRng = mulberry(0x7e47); // reproducible treatment assignment
 
+/** Masked DQN forward (same policy class as training/arena). Loaded once. */
+function brainPolicy(name: string, seed: number) {
+  const net = JSON.parse(readFileSync(BRAIN_FILE, 'utf8')) as {
+    w1: number[][]; b1: number[]; w2: number[][]; b2: number[];
+  };
+  const forward = (x: number[], mask: boolean[]): number => {
+    const h = net.b1.map((b, j) => Math.max(0, b + net.w1[j].reduce((s, w, i) => s + w * x[i], 0)));
+    const q = net.b2.map((b, a) => b + net.w2[a].reduce((s, w, j) => s + w * h[j], 0));
+    let best = -1;
+    for (let a = 0; a < q.length; a++) {
+      if (!mask[a]) continue;
+      if (best === -1 || q[a] > q[best]) best = a;
+    }
+    return best === -1 ? 0 : best;
+  };
+  return macroPolicy(name, (vec, _obs, mask) => forward(vec, mask), seed);
+}
+
 interface AgentHandle {
   client: AgentClient;
   stop: boolean;
@@ -70,6 +91,8 @@ interface AgentHandle {
   history: { kind: string; label: string; assignedAt: number; completedAt: number }[];
   /** Exposure-intervention arm (wide viewport when true). */
   treated?: boolean;
+  /** Trained-net policy when MODE === 'brain'. */
+  brain?: import('./policy.ts').Policy;
 }
 
 const rtts: number[] = [];
@@ -84,13 +107,14 @@ async function spawnAgent(i: number) {
   const persona = PERSONAS[personaName];
   const rng = mulberry(0xabc0 + i);
   const mem: Memory = {};
-  const goalDriven = MODE === 'goals' || (MODE === 'mixed' && i % 2 === 0);
+  const goalDriven = MODE !== 'brain' && (MODE === 'goals' || (MODE === 'mixed' && i % 2 === 0));
   const gs: GoalState | null = goalDriven
     ? { goal: assignGoal(rng), assignedAt: Date.now(), completedAt: null, opportunist: rng() < 0.5 }
     : null;
   const treated = TREAT_P > 0 && treatRng() < TREAT_P;
   const client = await AgentClient.connect(URL, `${UID_PREFIX}${i}`, `Bot${i}`);
   const handle: AgentHandle = { client, stop: false, gs, mem, history: [], treated };
+  if (MODE === 'brain') handle.brain = brainPolicy(`dqn:${i}`, 0xd0a1 + i * 17);
   if (TREAT_P > 0) treatments.push({ uid: `${UID_PREFIX}${i}`, playerId: client.playerId, treated });
   agents.push(handle);
   void (async () => {
@@ -131,6 +155,8 @@ async function spawnAgent(i: number) {
           };
         }
         action = goalDecide(obs, rng, mem, handle.gs);
+      } else if (MODE === 'brain') {
+        action = await handle.brain!.decide(obs);
       } else {
         action = persona(obs, rng, mem);
       }
@@ -141,7 +167,7 @@ async function spawnAgent(i: number) {
             t: Date.now(),
             gn: obs.now, // server clock — shared timeline with WAL/ledger/acts
             p: obs.playerId,
-            pol: handle.gs ? `goals:${handle.gs.goal.kind}` : `persona:${personaName}`,
+            pol: handle.gs ? `goals:${handle.gs.goal.kind}` : MODE === 'brain' ? 'dqn:swarm' : `persona:${personaName}`,
             o: r3(encodeObs(obs)),
             a: action ? action.type : null,
             ...(action ? { am: action } : {}),
