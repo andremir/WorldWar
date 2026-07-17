@@ -76,7 +76,7 @@ Each turn you receive your situation as JSON. Choose ONE strategic stance for th
 - "defend": walls, garrison, seek truces
 Reply with ONLY a JSON object: {"stance": "...", "targetPlayerId": "... or omit", "note": "one short sentence"}.`;
 
-async function llmGoal(apiKey: string, personaHint: string, obs: Observation): Promise<Goal> {
+export async function llmGoal(apiKey: string, personaHint: string, obs: Observation): Promise<Goal> {
   const res = await fetch(API, {
     method: 'POST',
     headers: {
@@ -105,7 +105,7 @@ async function llmGoal(apiKey: string, personaHint: string, obs: Observation): P
   return goal;
 }
 
-const EXECUTORS = { expand: farmer, trade: trader, raid: warlord, defend: turtle } as const;
+export const EXECUTORS = { expand: farmer, trade: trader, raid: warlord, defend: turtle } as const;
 
 export class Strategist {
   goal: Goal = { stance: 'expand', note: 'bootstrapping' };

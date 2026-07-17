@@ -1,0 +1,42 @@
+{
+  "n_treated": 200,
+  "n_control": 200,
+  "outcomes": {
+    "battle": {
+      "treated_rate": 0,
+      "control_rate": 0.005,
+      "z": -1.0012523486435176,
+      "p": 0.31670484471646043
+    },
+    "attacks_tried": {
+      "treated_rate": 0,
+      "control_rate": 0.005,
+      "z": -1.0012523486435176,
+      "p": 0.31670484471646043
+    },
+    "outposts": {
+      "treated_rate": 0,
+      "control_rate": 0,
+      "z": 0,
+      "p": 0.9999999989999999
+    },
+    "diplo_propose": {
+      "treated_rate": 0.245,
+      "control_rate": 0.255,
+      "z": -0.23094010767585052,
+      "p": 0.8173614221193457
+    },
+    "trades": {
+      "treated_rate": 1,
+      "control_rate": 1,
+      "z": 0,
+      "p": 0.9999999989999999
+    },
+    "alliance": {
+      "treated_rate": 0,
+      "control_rate": 0,
+      "z": 0,
+      "p": 0.9999999989999999
+    }
+  }
+}

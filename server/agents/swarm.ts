@@ -20,6 +20,7 @@ import { assignGoal, goalDecide, goalDone, goalLabel, nextGoal, pacifistDone, RE
 import { Mlflow } from './mlflow.ts';
 import { metaParams, runMeta } from './meta.ts';
 import { encodeObs, macroPolicy } from './policy.ts';
+import { EXECUTORS, llmGoal, type Goal } from './strategist.ts';
 import { r3, trajEnabled, trajRecord } from './trajlog.ts';
 
 const arg = (name: string, def: string) => {
@@ -30,10 +31,25 @@ const URL = arg('url', 'ws://localhost:3999');
 const RAMP = arg('ramp', '100,250,500').split(',').map(Number);
 const STAGE_S = Number(arg('stage', '45'));
 /** goals | instinct | mixed (half goal-driven, half instinct — the comparison study). */
-const MODE = arg('mode', 'mixed'); // goals | instinct | mixed | brain
+const MODE = arg('mode', 'mixed'); // goals | instinct | mixed | brain | llm
 // --mode brain: every agent runs a trained DQN (masked forward over the macro
 // menu) — the information-SENSITIVE population for exposure experiments.
 const BRAIN_FILE = arg('brain', 'agents/results/dqn-seed33.json');
+// --mode llm: a Haiku strategist sets each agent's stance on a slow cadence
+// (--decide game-minutes); the persona executors run it fast. The other
+// information-sensitive population — an LLM that can consume a wider viewport.
+const DECIDE_GAME_MIN = Number(arg('decide', '30'));
+const LLM_API_KEY = process.env.ANTHROPIC_API_KEY ?? null;
+if (MODE === 'llm' && !LLM_API_KEY) {
+  console.error('--mode llm needs ANTHROPIC_API_KEY (source server/.env).');
+  process.exit(1);
+}
+const LLM_PERSONAS = [
+  'An expansionist who believes land is destiny; settles and claims nodes, fights only when crowded.',
+  'A merchant prince: profit over pride. Loves trade routes and harbors; pays tribute if cheaper than war.',
+  'A ruthless conqueror who respects only strength. Extorts the weak, honors truces only while rearming.',
+  'A cautious defender: walls first, then diplomacy. Offers truces widely and never breaks an oath.',
+];
 /** Distinct uid namespace per generator process, so several swarm processes
  * (e.g. sharded across cores/machines) never collide on player identities. */
 const UID_PREFIX = arg('uidPrefix', 'swarm');
@@ -55,6 +71,7 @@ const THINK_GAME_MIN: [number, number] = [
   Number(arg('thinkMax', '120')),
 ];
 let THINK_MS: [number, number] = [2500, 6000]; // resolved once gameSpeed is known
+let DECIDE_MS = DECIDE_GAME_MIN * 60_000; // LLM stance cadence, resolved with gameSpeed
 let SERVER_META: { gameSpeed?: number; rulesVersion?: number } = {};
 
 const mulberry = (seed: number) => () => {
@@ -97,6 +114,11 @@ interface AgentHandle {
   viewR?: number;
   /** Trained-net policy when MODE === 'brain'. */
   brain?: import('./policy.ts').Policy;
+  /** LLM-strategist state when MODE === 'llm'. */
+  personaHint?: string;
+  llmGoal?: Goal;
+  lastDecideMs?: number;
+  llmDeciding?: boolean;
 }
 
 const rtts: number[] = [];
@@ -120,6 +142,7 @@ async function spawnAgent(i: number) {
   const client = await AgentClient.connect(URL, `${UID_PREFIX}${i}`, `Bot${i}`);
   const handle: AgentHandle = { client, stop: false, gs, mem, history: [], treated, viewR: dose ?? (TREAT_P > 0 ? (treated ? 12 : 4) : undefined) };
   if (MODE === 'brain') handle.brain = brainPolicy(`dqn:${i}`, 0xd0a1 + i * 17);
+  if (MODE === 'llm') handle.personaHint = LLM_PERSONAS[i % LLM_PERSONAS.length];
   if (TREAT_P > 0 || DOSES) treatments.push({ uid: `${UID_PREFIX}${i}`, playerId: client.playerId, ...(DOSES ? { dose } : { treated }) });
   agents.push(handle);
   void (async () => {
@@ -162,6 +185,19 @@ async function spawnAgent(i: number) {
         action = goalDecide(obs, rng, mem, handle.gs);
       } else if (MODE === 'brain') {
         action = await handle.brain!.decide(obs);
+      } else if (MODE === 'llm') {
+        // Slow Haiku stance (non-blocking so API latency never stalls the fast
+        // executor loop); persona executes whatever stance is currently set.
+        const nowMs = Date.now();
+        if (!handle.llmDeciding && (handle.lastDecideMs === undefined || nowMs - handle.lastDecideMs >= DECIDE_MS)) {
+          handle.llmDeciding = true;
+          handle.lastDecideMs = nowMs;
+          void llmGoal(LLM_API_KEY!, handle.personaHint!, obs)
+            .then((g) => { handle.llmGoal = g; })
+            .catch(() => void 0)
+            .finally(() => { handle.llmDeciding = false; });
+        }
+        action = EXECUTORS[handle.llmGoal?.stance ?? 'expand'](obs, rng, mem);
       } else {
         action = persona(obs, rng, mem);
       }
@@ -172,7 +208,7 @@ async function spawnAgent(i: number) {
             t: Date.now(),
             gn: obs.now, // server clock — shared timeline with WAL/ledger/acts
             p: obs.playerId,
-            pol: handle.gs ? `goals:${handle.gs.goal.kind}` : MODE === 'brain' ? 'dqn:swarm' : `persona:${personaName}`,
+            pol: handle.gs ? `goals:${handle.gs.goal.kind}` : MODE === 'brain' ? 'dqn:swarm' : MODE === 'llm' ? `llm:${handle.llmGoal?.stance ?? 'expand'}` : `persona:${personaName}`,
             o: r3(encodeObs(obs)),
             a: action ? action.type : null,
             ...(action ? { am: action } : {}),
@@ -274,9 +310,13 @@ try {
     (THINK_GAME_MIN[0] * 60_000) / st.gameSpeed,
     (THINK_GAME_MIN[1] * 60_000) / st.gameSpeed,
   ];
+  DECIDE_MS = (DECIDE_GAME_MIN * 60_000) / st.gameSpeed;
   console.log(
     `cadence: ${THINK_GAME_MIN[0]}-${THINK_GAME_MIN[1]} game-min between decisions = ${Math.round(THINK_MS[0])}-${Math.round(THINK_MS[1])}ms real at ${st.gameSpeed}x (rules v${st.rulesVersion})`,
   );
+  if (MODE === 'llm') {
+    console.log(`  llm: Haiku stance every ${DECIDE_GAME_MIN} game-min = ${Math.round(DECIDE_MS)}ms real at ${st.gameSpeed}x`);
+  }
 } catch {
   console.log(`  (stats endpoint unreachable — falling back to wall-clock cadence ${THINK_MS[0]}-${THINK_MS[1]}ms)`);
 }
