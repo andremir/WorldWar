@@ -42,9 +42,11 @@ const UID_PREFIX = arg('uidPrefix', 'swarm');
 // Treated agents see a WIDE region (12°), controls a narrow one (4°) — the
 // exposure ledger then lets analysis compare adoption/trade/alliance rates
 // between arms. Assignment is stamped into the results JSON and MLflow.
-const TREAT = arg('treat', ''); // e.g. "viewport:0.5"
+const TREAT = arg('treat', ''); // "viewport:0.5" (binary) | "viewport-dose:2,4,8,12,16"
 const TREAT_P = TREAT.startsWith('viewport:') ? Number(TREAT.split(':')[1]) : 0;
-const treatments: { uid: string; playerId: string | null; treated: boolean }[] = [];
+/** Dose-response mode: each agent draws one viewport radius uniformly. */
+const DOSES = TREAT.startsWith('viewport-dose:') ? TREAT.split(':')[1].split(',').map(Number) : null;
+const treatments: { uid: string; playerId: string | null; treated?: boolean; dose?: number }[] = [];
 /** Agent decision cadence in GAME-MINUTES (logical time). Two runs at
  * different server speeds then expose agents to the SAME number of decisions
  * per game-day — the research-validity fix for wall-clock cadence. */
@@ -91,6 +93,8 @@ interface AgentHandle {
   history: { kind: string; label: string; assignedAt: number; completedAt: number }[];
   /** Exposure-intervention arm (wide viewport when true). */
   treated?: boolean;
+  /** Assigned viewport radius in degrees (binary or dose arms). */
+  viewR?: number;
   /** Trained-net policy when MODE === 'brain'. */
   brain?: import('./policy.ts').Policy;
 }
@@ -112,10 +116,11 @@ async function spawnAgent(i: number) {
     ? { goal: assignGoal(rng), assignedAt: Date.now(), completedAt: null, opportunist: rng() < 0.5 }
     : null;
   const treated = TREAT_P > 0 && treatRng() < TREAT_P;
+  const dose = DOSES ? DOSES[Math.floor(treatRng() * DOSES.length)] : undefined;
   const client = await AgentClient.connect(URL, `${UID_PREFIX}${i}`, `Bot${i}`);
-  const handle: AgentHandle = { client, stop: false, gs, mem, history: [], treated };
+  const handle: AgentHandle = { client, stop: false, gs, mem, history: [], treated, viewR: dose ?? (TREAT_P > 0 ? (treated ? 12 : 4) : undefined) };
   if (MODE === 'brain') handle.brain = brainPolicy(`dqn:${i}`, 0xd0a1 + i * 17);
-  if (TREAT_P > 0) treatments.push({ uid: `${UID_PREFIX}${i}`, playerId: client.playerId, treated });
+  if (TREAT_P > 0 || DOSES) treatments.push({ uid: `${UID_PREFIX}${i}`, playerId: client.playerId, ...(DOSES ? { dose } : { treated }) });
   agents.push(handle);
   void (async () => {
     let viewSet = false;
@@ -125,7 +130,7 @@ async function spawnAgent(i: number) {
       const obs = client.observe();
       if (!viewSet && obs.me.cities.length) {
         const c = obs.me.cities[0];
-        const r = handle.treated ? 12 : 4;
+        const r = handle.viewR ?? 4;
         client.setView(c.lat - r, c.lng - r * 1.5, c.lat + r, c.lng + r * 1.5);
         viewSet = true;
       }
