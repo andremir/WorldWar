@@ -22,7 +22,7 @@ import { assignGoal, goalDecide, goalDone, goalLabel, nextGoal, pacifistDone, RE
 import { Mlflow } from './mlflow.ts';
 import { metaParams, runMeta } from './meta.ts';
 import { encodeObs, macroPolicy } from './policy.ts';
-import { EXECUTORS, llmGoalMeta, type Goal } from './strategist.ts';
+import { EXECUTORS, llmGoalMeta, MODEL as STRATEGIST_MODEL_ID, PROVIDER, STRATEGIST_KEY_ENV, type Goal } from './strategist.ts';
 import { r3, trajEnabled, trajRecord } from './trajlog.ts';
 import type { ClientMsg } from '../../shared/types.ts';
 
@@ -42,9 +42,9 @@ const BRAIN_FILE = arg('brain', 'agents/results/dqn-seed33.json');
 // (--decide game-minutes); the persona executors run it fast. The other
 // information-sensitive population — an LLM that can consume a wider viewport.
 const DECIDE_GAME_MIN = Number(arg('decide', '30'));
-const LLM_API_KEY = process.env.ANTHROPIC_API_KEY ?? null;
+const LLM_API_KEY = process.env[STRATEGIST_KEY_ENV] ?? null;
 if (MODE === 'llm' && !LLM_API_KEY) {
-  console.error('--mode llm needs ANTHROPIC_API_KEY (source server/.env).');
+  console.error(`--mode llm (provider=${PROVIDER}) needs ${STRATEGIST_KEY_ENV} (source server/.env).`);
   process.exit(1);
 }
 const LLM_PERSONAS = [
@@ -622,7 +622,8 @@ const manifest = {
   dirty: dirtyDiff.length > 0,
   diffSha256: dirtyDiff ? createHash('sha256').update(dirtyDiff).digest('hex') : null,
   command: process.argv.slice(1).join(' '),
-  model: MODE === 'llm' ? (process.env.STRATEGIST_MODEL ?? 'claude-haiku-4-5-20251001') : null,
+  provider: MODE === 'llm' ? PROVIDER : null,
+  model: MODE === 'llm' ? STRATEGIST_MODEL_ID : null,
   promptVersion: MODE === 'llm' ? PROMPT_VERSION : null,
   decideGameMin: MODE === 'llm' ? DECIDE_GAME_MIN : null,
   warmupGameMin: MODE === 'llm' ? WARMUP_GAME_MIN : null,
@@ -642,8 +643,14 @@ writeFileSync(outFile, JSON.stringify({ meta: META, manifest, url: URL, ramp: RA
 console.log(`results → ${outFile}`);
 if (MODE === 'llm') {
   const c = llmStats;
-  const cost = (c.inTok * 1 + c.cacheRead * 0.1 + c.cacheWrite * 1.25 + c.outTok * 5) / 1e6;
-  console.log(`  llm: ${c.calls} calls (${c.ok} ok / ${c.err} err), tokens in=${c.inTok} out=${c.outTok} cacheRead=${c.cacheRead} → measured cost ≈ $${cost.toFixed(3)}${DECLOG ? `, decisions → ${DECLOG}` : ''}`);
+  // $/Mtok by provider (out includes reasoning tokens for Muse).
+  const RATES = {
+    anthropic: { in: 1, cacheRead: 0.1, cacheWrite: 1.25, out: 5 }, // Haiku 4.5
+    meta: { in: 1.25, cacheRead: 0.15, cacheWrite: 0, out: 4.25 }, // Muse Spark 1.1
+  } as const;
+  const r = RATES[PROVIDER];
+  const cost = (c.inTok * r.in + c.cacheRead * r.cacheRead + c.cacheWrite * r.cacheWrite + c.outTok * r.out) / 1e6;
+  console.log(`  llm(${PROVIDER}/${STRATEGIST_MODEL_ID}): ${c.calls} calls (${c.ok} ok / ${c.err} err), tokens in=${c.inTok} out=${c.outTok} cacheRead=${c.cacheRead} → measured cost ≈ $${cost.toFixed(3)}${DECLOG ? `, decisions → ${DECLOG}` : ''}`);
 }
 
 for (const a of agents) {

@@ -151,7 +151,20 @@ for (const w of worlds) {
 }
 mech.mean_rivals_wide = mech.rivals_wide.length ? mean(mech.rivals_wide) : null;
 mech.mean_rivals_narrow = mech.rivals_narrow.length ? mean(mech.rivals_narrow) : null;
-mech.measured_cost_usd = (mech.inTok * 1 + mech.cacheRead * 0.1 + mech.cacheWrite * 1.25 + mech.outTok * 5) / 1e6;
+// Provider-aware pricing ($/Mtok). Read the provider from a world's run manifest.
+const RATES = {
+  anthropic: { in: 1, cacheRead: 0.1, cacheWrite: 1.25, out: 5 },
+  meta: { in: 1.25, cacheRead: 0.15, cacheWrite: 0, out: 4.25 },
+};
+let provider = 'anthropic';
+for (const w of manifest.worlds) {
+  const rp = abs(w.runOut);
+  if (existsSync(rp)) { try { provider = JSON.parse(readFileSync(rp, 'utf8')).manifest?.provider ?? provider; break; } catch { /* ignore */ } }
+}
+const r = RATES[provider] ?? RATES.anthropic;
+mech.provider = provider;
+mech.model = (() => { for (const w of manifest.worlds) { const rp = abs(w.runOut); if (existsSync(rp)) { try { return JSON.parse(readFileSync(rp, 'utf8')).manifest?.model ?? null; } catch { /* */ } } } return null; })();
+mech.measured_cost_usd = (mech.inTok * r.in + mech.cacheRead * r.cacheRead + mech.cacheWrite * r.cacheWrite + mech.outTok * r.out) / 1e6;
 delete mech.rivals_wide; delete mech.rivals_narrow;
 report.mechanism = mech;
 report.caveat = 'World is the unit of randomization; world-effect perm_p is assignment-based (no within-world independence assumed). direct_effect cluster_se uses between-world spread. Small #worlds → wide intervals; scale reps for power.';

@@ -20,8 +20,20 @@ export interface Goal {
   note?: string;
 }
 
-const MODEL = process.env.STRATEGIST_MODEL ?? 'claude-haiku-4-5-20251001';
-const API = 'https://api.anthropic.com/v1/messages';
+export const MODEL = process.env.STRATEGIST_MODEL ?? 'claude-haiku-4-5-20251001';
+/** Provider is inferred from the model id (muse* → Meta Model API) unless
+ * STRATEGIST_PROVIDER forces it. Both take the same Observation and return the
+ * same Goal; only the wire format differs. */
+export const PROVIDER: 'anthropic' | 'meta' =
+  (process.env.STRATEGIST_PROVIDER as 'anthropic' | 'meta') ?? (/^muse/i.test(MODEL) ? 'meta' : 'anthropic');
+const ANTHROPIC_API = 'https://api.anthropic.com/v1/messages';
+const META_API = 'https://api.meta.ai/v1/chat/completions';
+/** Env var holding the key for the active provider (for callers/logging). */
+export const STRATEGIST_KEY_ENV = PROVIDER === 'meta' ? 'META_API_KEY' : 'ANTHROPIC_API_KEY';
+/** Muse Spark is a reasoning model: it spends most completion tokens on hidden
+ * reasoning (~280 even at low effort), so it needs a large budget to reach the
+ * JSON, whereas Haiku answers in ~50. */
+const META_MAX_TOKENS = 1024;
 
 /** Compact, token-cheap summary of what this player can see. */
 export function encodeObservation(obs: Observation): string {
@@ -85,21 +97,46 @@ export interface GoalMeta {
   latencyMs: number;
 }
 
-/** Rich result: the goal plus per-call telemetry. `decideGoal` unwraps it for
- * callers that only want the Goal. */
-export async function llmGoalMeta(
-  apiKey: string,
-  personaHint: string,
-  obs: Observation,
-): Promise<{ goal: Goal; meta: GoalMeta }> {
+/** Raw text reply + usage from whichever provider is active. */
+async function callModel(apiKey: string, personaHint: string, obs: Observation): Promise<{ text: string; meta: GoalMeta }> {
   const started = Date.now();
-  const res = await fetch(API, {
+  const finish = (text: string, u: { in: number; out: number; cacheRead: number; cacheWrite: number }) => ({
+    text,
+    meta: { inTokens: u.in, outTokens: u.out, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, latencyMs: Date.now() - started },
+  });
+
+  if (PROVIDER === 'meta') {
+    // OpenAI-compatible Meta Model API. Muse is a reasoning model, so give it a
+    // large completion budget (most of it is spent thinking) and low effort.
+    const res = await fetch(META_API, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({
+        model: MODEL,
+        max_completion_tokens: META_MAX_TOKENS,
+        reasoning_effort: 'low',
+        messages: [
+          { role: 'system', content: `${SYSTEM}\n\nYour personality: ${personaHint}` },
+          { role: 'user', content: encodeObservation(obs) },
+        ],
+      }),
+      signal: AbortSignal.timeout(60_000), // reasoning models are slower
+    });
+    if (!res.ok) throw new Error(`Meta API ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const data = (await res.json()) as {
+      choices?: { message?: { content?: string | null }; finish_reason?: string }[];
+      usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
+    };
+    const text = data.choices?.[0]?.message?.content ?? '';
+    if (!text) throw new Error(`empty content (finish=${data.choices?.[0]?.finish_reason ?? '?'} — raise META_MAX_TOKENS)`);
+    const u = data.usage ?? {};
+    return finish(text, { in: u.prompt_tokens ?? 0, out: u.completion_tokens ?? 0, cacheRead: u.prompt_tokens_details?.cached_tokens ?? 0, cacheWrite: 0 });
+  }
+
+  // Anthropic Messages API (default).
+  const res = await fetch(ANTHROPIC_API, {
     method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-    },
+    headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
     body: JSON.stringify({
       model: MODEL,
       max_tokens: 150,
@@ -114,26 +151,25 @@ export async function llmGoalMeta(
   if (!res.ok) throw new Error(`Anthropic API ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const data = (await res.json()) as {
     content: { type: string; text?: string }[];
-    usage?: {
-      input_tokens?: number;
-      output_tokens?: number;
-      cache_read_input_tokens?: number;
-      cache_creation_input_tokens?: number;
-    };
+    usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
   };
   const text = data.content.find((b) => b.type === 'text')?.text ?? '';
+  const u = data.usage ?? {};
+  return finish(text, { in: u.input_tokens ?? 0, out: u.output_tokens ?? 0, cacheRead: u.cache_read_input_tokens ?? 0, cacheWrite: u.cache_creation_input_tokens ?? 0 });
+}
+
+/** Rich result: the goal plus per-call telemetry. `llmGoal` unwraps it for
+ * callers that only want the Goal. */
+export async function llmGoalMeta(
+  apiKey: string,
+  personaHint: string,
+  obs: Observation,
+): Promise<{ goal: Goal; meta: GoalMeta }> {
+  const { text, meta } = await callModel(apiKey, personaHint, obs);
   const match = text.match(/\{[\s\S]*\}/);
   if (!match) throw new Error(`no JSON in reply: ${text.slice(0, 120)}`);
   const goal = JSON.parse(match[0]) as Goal;
   if (!['expand', 'trade', 'raid', 'defend'].includes(goal.stance)) goal.stance = 'expand';
-  const u = data.usage ?? {};
-  const meta: GoalMeta = {
-    inTokens: u.input_tokens ?? 0,
-    outTokens: u.output_tokens ?? 0,
-    cacheRead: u.cache_read_input_tokens ?? 0,
-    cacheWrite: u.cache_creation_input_tokens ?? 0,
-    latencyMs: Date.now() - started,
-  };
   return { goal, meta };
 }
 
