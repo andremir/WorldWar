@@ -76,7 +76,10 @@ async function waitServerReady(statsPort, timeoutMs = 20000) {
 
 const running = new Set();
 async function runWorld(w) {
-  const port = BASE_PORT + w.idx;
+  // Space ports by 2: each server binds PORT (ws) AND PORT+1 (stats http), so
+  // consecutive worlds must be ≥2 apart or world N's stats port collides with
+  // world N+1's game port (the bug that left every world but the last dead).
+  const port = BASE_PORT + w.idx * 2;
   const statsPort = port + 1;
   const ledger = rel(`${EXP}-w${w.idx}-ledger.jsonl`);
   const runOut = rel(`${EXP}-w${w.idx}-run.json`);
@@ -100,7 +103,7 @@ async function runWorld(w) {
     '--ramp', String(AGENTS), '--stage', String(STAGE),
     '--treat', `viewport:${w.sat}`, '--decide', String(DECIDE), '--warmup', String(WARMUP),
     '--uidPrefix', `${EXP}w${w.idx}_`, '--declog', declog, '--out', runOut,
-  ], { cwd: SERVER_DIR, env: process.env, stdio: 'ignore' });
+  ], { cwd: SERVER_DIR, env: { ...process.env, GAME_SPEED: String(SPEED) }, stdio: 'ignore' });
   running.add(swarm);
   console.log(`  ${tag}: started (port ${port})`);
   await waitExit(swarm);
