@@ -356,6 +356,35 @@ measured cost $6.31. Trades stay inert — there is no market-order intent, only
 diplo/war/alliance. Committed artifacts: exposure7-analysis.json,
 exposure7-manifest.json.
 
+**Exposure experiment #8 (2026-07-18): POWERED — wider information makes LLM
+agents less violent.** The confirmatory run #7 called for: 15 independent worlds
+across the full saturation gradient (0/25/50/75/100% wide, 3 worlds each), 30
+Haiku agents per world, on the living action-space system. World is the unit of
+randomization (permutation-inference p-values make no within-world independence
+assumption). **Headline, significant on both estimands: more information → less
+war.** Battle: world-level slope −0.071 (**perm p = 0.001**), within-world direct
+effect −0.069 (**p = 0.001**, 95% CI [−0.11, −0.03]). Battle density falls down
+the gradient — **30 → 8 → 19 → 2 → 0 per world** as saturation rises — hitting
+**zero once every agent is wide.** The mechanism is right there in the decision
+log: **wide agents chose the "raid" stance 0 times in 812 calls; narrow agents
+chose it 38 times.** A narrow view nudges an agent to raid the nearest visible
+rival; a wide view of the crowded neighborhood never does. Secondary (direct
+effects significant, world-level n.s.): wide agents propose slightly **less**
+diplomacy (−0.068, p = 0.018) and form slightly **more** alliances (+0.118,
+p = 0.043). Trades null (no market intent). This is the first well-powered
+exposure result in the program, and it is the **opposite** of the trained DQN
+(#2, which turned information into aggression, z = +4.78): a coarse-RL policy
+weaponizes information, a stronger LLM policy pacifies with it. Caveats: one
+model (Haiku), one action design, 15 worlds; the diplo/alliance world-level
+(spillover) effects are not significant — only the direct within-world effects
+are. Manipulation real (710 vs 297 rivals). Measured decision cost $26.73 (1
+error / 1556 calls); the true spend was higher — a multi-world orchestrator bug
+(servers past the first batch intermittently fail to bind under sustained load,
+even after group-kill teardown) forced the high-saturation worlds to be run as
+fresh single batches and merged; the merge is valid since worlds are independent
+units. That orchestrator fragility is the main open engineering debt. Committed
+artifacts: exposure8full-analysis.json, exposure8full-manifest.json.
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?

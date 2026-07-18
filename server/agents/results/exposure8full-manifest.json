@@ -1,0 +1,154 @@
+{
+  "exp": "exposure8full",
+  "sats": [
+    0,
+    0.25,
+    0.5,
+    0.75,
+    1
+  ],
+  "reps": 3,
+  "agents": 30,
+  "stageSec": 400,
+  "gameSpeed": 600,
+  "decideGameMin": 900,
+  "warmupGameMin": 20,
+  "basePort": 3801,
+  "worlds": [
+    {
+      "idx": 0,
+      "sat": 0,
+      "rep": 0,
+      "ok": true,
+      "runOut": "agents/results/exposure8-w0-run.json",
+      "ledger": "agents/results/exposure8-w0-ledger.jsonl",
+      "declog": "agents/results/exposure8-w0-decisions.jsonl"
+    },
+    {
+      "idx": 1,
+      "sat": 0,
+      "rep": 1,
+      "ok": true,
+      "runOut": "agents/results/exposure8-w1-run.json",
+      "ledger": "agents/results/exposure8-w1-ledger.jsonl",
+      "declog": "agents/results/exposure8-w1-decisions.jsonl"
+    },
+    {
+      "idx": 2,
+      "sat": 0,
+      "rep": 2,
+      "ok": true,
+      "runOut": "agents/results/exposure8-w2-run.json",
+      "ledger": "agents/results/exposure8-w2-ledger.jsonl",
+      "declog": "agents/results/exposure8-w2-decisions.jsonl"
+    },
+    {
+      "idx": 3,
+      "sat": 0.25,
+      "rep": 0,
+      "ok": true,
+      "runOut": "agents/results/exposure8-w3-run.json",
+      "ledger": "agents/results/exposure8-w3-ledger.jsonl",
+      "declog": "agents/results/exposure8-w3-decisions.jsonl"
+    },
+    {
+      "idx": 4,
+      "sat": 0.25,
+      "rep": 1,
+      "ok": true,
+      "runOut": "agents/results/exposure8-w4-run.json",
+      "ledger": "agents/results/exposure8-w4-ledger.jsonl",
+      "declog": "agents/results/exposure8-w4-decisions.jsonl"
+    },
+    {
+      "idx": 5,
+      "sat": 0.25,
+      "rep": 2,
+      "ok": true,
+      "runOut": "agents/results/exposure8-w5-run.json",
+      "ledger": "agents/results/exposure8-w5-ledger.jsonl",
+      "declog": "agents/results/exposure8-w5-decisions.jsonl"
+    },
+    {
+      "idx": 6,
+      "sat": 0.5,
+      "rep": 0,
+      "ok": true,
+      "runOut": "agents/results/exposure8-w6-run.json",
+      "ledger": "agents/results/exposure8-w6-ledger.jsonl",
+      "declog": "agents/results/exposure8-w6-decisions.jsonl"
+    },
+    {
+      "idx": 7,
+      "sat": 0.5,
+      "rep": 1,
+      "ok": true,
+      "runOut": "agents/results/exposure8-w7-run.json",
+      "ledger": "agents/results/exposure8-w7-ledger.jsonl",
+      "declog": "agents/results/exposure8-w7-decisions.jsonl"
+    },
+    {
+      "idx": 8,
+      "sat": 0.5,
+      "rep": 2,
+      "ok": true,
+      "runOut": "agents/results/exposure8-w8-run.json",
+      "ledger": "agents/results/exposure8-w8-ledger.jsonl",
+      "declog": "agents/results/exposure8-w8-decisions.jsonl"
+    },
+    {
+      "idx": 0,
+      "sat": 0.75,
+      "rep": 0,
+      "ok": true,
+      "runOut": "agents/results/exposure8hi-w0-run.json",
+      "ledger": "agents/results/exposure8hi-w0-ledger.jsonl",
+      "declog": "agents/results/exposure8hi-w0-decisions.jsonl"
+    },
+    {
+      "idx": 1,
+      "sat": 0.75,
+      "rep": 1,
+      "ok": true,
+      "runOut": "agents/results/exposure8hi-w1-run.json",
+      "ledger": "agents/results/exposure8hi-w1-ledger.jsonl",
+      "declog": "agents/results/exposure8hi-w1-decisions.jsonl"
+    },
+    {
+      "idx": 2,
+      "sat": 0.75,
+      "rep": 2,
+      "ok": true,
+      "runOut": "agents/results/exposure8hi-w2-run.json",
+      "ledger": "agents/results/exposure8hi-w2-ledger.jsonl",
+      "declog": "agents/results/exposure8hi-w2-decisions.jsonl"
+    },
+    {
+      "idx": 0,
+      "sat": 1,
+      "rep": 0,
+      "ok": true,
+      "runOut": "agents/results/exposure8s1-w0-run.json",
+      "ledger": "agents/results/exposure8s1-w0-ledger.jsonl",
+      "declog": "agents/results/exposure8s1-w0-decisions.jsonl"
+    },
+    {
+      "idx": 1,
+      "sat": 1,
+      "rep": 1,
+      "ok": true,
+      "runOut": "agents/results/exposure8s1-w1-run.json",
+      "ledger": "agents/results/exposure8s1-w1-ledger.jsonl",
+      "declog": "agents/results/exposure8s1-w1-decisions.jsonl"
+    },
+    {
+      "idx": 2,
+      "sat": 1,
+      "rep": 2,
+      "ok": true,
+      "runOut": "agents/results/exposure8s1-w2-run.json",
+      "ledger": "agents/results/exposure8s1-w2-ledger.jsonl",
+      "declog": "agents/results/exposure8s1-w2-decisions.jsonl"
+    }
+  ]
+}
