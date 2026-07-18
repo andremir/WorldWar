@@ -383,27 +383,38 @@ try {
 }
 
 // Resolve logical cadence against the server's real speed.
-try {
+{
+  // Resolve gameSpeed to convert game-minute cadences to real ms. The stats
+  // endpoint is authoritative, but under concurrent multi-world startup its
+  // fetch can time out — so retry, then fall back to the GAME_SPEED env the
+  // launcher sets. NEVER silently leave cadences at raw game-minutes: that once
+  // set warm-up to ~1200s and produced worlds with zero LLM decisions.
   const statsUrl = URL.replace(/^ws/, 'http').replace(/:(\d+)$/, (_, p) => `:${Number(p) + 1}`) + '/stats';
-  const st = (await (await fetch(statsUrl, { signal: AbortSignal.timeout(3000) })).json()) as {
-    gameSpeed: number;
-    rulesVersion: number;
-  };
-  SERVER_META = st;
-  THINK_MS = [
-    (THINK_GAME_MIN[0] * 60_000) / st.gameSpeed,
-    (THINK_GAME_MIN[1] * 60_000) / st.gameSpeed,
-  ];
-  DECIDE_MS = (DECIDE_GAME_MIN * 60_000) / st.gameSpeed;
-  WARMUP_MS = (WARMUP_GAME_MIN * 60_000) / st.gameSpeed;
+  type Stats = { gameSpeed: number; rulesVersion: number };
+  let st: Stats | null = null;
+  for (let attempt = 0; attempt < 5 && !st; attempt++) {
+    try {
+      st = (await (await fetch(statsUrl, { signal: AbortSignal.timeout(4000) })).json()) as Stats;
+    } catch {
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+  const envSpeed = Number(process.env.GAME_SPEED);
+  const gameSpeed = st?.gameSpeed ?? (envSpeed > 0 ? envSpeed : 0);
+  if (!gameSpeed) {
+    console.error('FATAL: could not resolve gameSpeed (stats endpoint unreachable and no GAME_SPEED env) — refusing to run with unscaled cadence.');
+    process.exit(1);
+  }
+  SERVER_META = { gameSpeed, rulesVersion: st?.rulesVersion };
+  THINK_MS = [(THINK_GAME_MIN[0] * 60_000) / gameSpeed, (THINK_GAME_MIN[1] * 60_000) / gameSpeed];
+  DECIDE_MS = (DECIDE_GAME_MIN * 60_000) / gameSpeed;
+  WARMUP_MS = (WARMUP_GAME_MIN * 60_000) / gameSpeed;
   console.log(
-    `cadence: ${THINK_GAME_MIN[0]}-${THINK_GAME_MIN[1]} game-min between decisions = ${Math.round(THINK_MS[0])}-${Math.round(THINK_MS[1])}ms real at ${st.gameSpeed}x (rules v${st.rulesVersion})`,
+    `cadence: ${THINK_GAME_MIN[0]}-${THINK_GAME_MIN[1]} game-min = ${Math.round(THINK_MS[0])}-${Math.round(THINK_MS[1])}ms real at ${gameSpeed}x${st ? ` (rules v${st.rulesVersion})` : ' (env fallback — stats endpoint was unreachable)'}`,
   );
   if (MODE === 'llm') {
-    console.log(`  llm: Haiku stance every ${DECIDE_GAME_MIN} game-min = ${Math.round(DECIDE_MS)}ms real at ${st.gameSpeed}x`);
+    console.log(`  llm: stance every ${DECIDE_GAME_MIN} game-min = ${Math.round(DECIDE_MS)}ms real, warm-up ${Math.round(WARMUP_MS)}ms`);
   }
-} catch {
-  console.log(`  (stats endpoint unreachable — falling back to wall-clock cadence ${THINK_MS[0]}-${THINK_MS[1]}ms)`);
 }
 
 const mlflow = new Mlflow();
