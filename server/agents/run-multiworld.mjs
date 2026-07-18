@@ -86,15 +86,21 @@ async function runWorld(w) {
   const declog = rel(`${EXP}-w${w.idx}-decisions.jsonl`);
   const tag = `w${w.idx}(sat=${w.sat})`;
 
+  // detached: give the server its own process GROUP so teardown can SIGKILL the
+  // whole tree (worker threads + gateway children). Killing just the parent
+  // orphaned those workers, and they piled up across batches until batch 3's
+  // servers couldn't start — the deterministic 3rd-batch failure.
   const server = spawn('npx', ['tsx', 'src/index.ts'], {
     cwd: SERVER_DIR,
     env: { ...process.env, RESEARCH: '1', RESEARCH_LOG: ledger, ALLOW_TEST_AUTH: '1', GAME_SPEED: String(SPEED), PORT: String(port), STATS_PORT: String(statsPort) },
     stdio: 'ignore',
+    detached: true,
   });
   running.add(server);
+  const killTree = (sig) => { try { process.kill(-server.pid, sig); } catch { try { server.kill(sig); } catch { /* gone */ } } };
   if (!(await waitServerReady(statsPort))) {
     console.error(`  ${tag}: server never became ready on :${statsPort} — skipping`);
-    server.kill('SIGKILL'); running.delete(server);
+    killTree('SIGKILL'); running.delete(server);
     return { ...w, ok: false };
   }
 
@@ -112,9 +118,8 @@ async function runWorld(w) {
   // exit — a lingering server starves the next batch's startup (the bug that
   // killed batch 3: new servers couldn't bind within the readiness window).
   const serverGone = waitExit(server);
-  server.kill('SIGTERM');
-  const killed = await Promise.race([serverGone.then(() => true), sleep(6000).then(() => false)]);
-  if (!killed) server.kill('SIGKILL');
+  killTree('SIGKILL'); // kill the whole group so no worker thread lingers
+  await Promise.race([serverGone.then(() => true), sleep(6000).then(() => false)]);
   running.delete(server);
   await sleep(1500); // let the ledger flush before the next batch reuses resources
   const ok = existsSync(join(SERVER_DIR, runOut));
@@ -122,7 +127,10 @@ async function runWorld(w) {
   return { ...w, ok, port, ledger, runOut, declog };
 }
 
-process.on('SIGINT', () => { for (const c of running) c.kill('SIGKILL'); process.exit(1); });
+process.on('SIGINT', () => {
+  for (const c of running) { try { process.kill(-c.pid, 'SIGKILL'); } catch { try { c.kill('SIGKILL'); } catch { /* gone */ } } }
+  process.exit(1);
+});
 
 const results = [];
 for (let i = 0; i < worlds.length; i += BATCH) {
