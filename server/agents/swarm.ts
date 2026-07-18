@@ -11,7 +11,9 @@
  * A stage FAILS the gate when rtt p95 > 2000 ms or errors > 10% of actions.
  * Results: printed table + JSON in agents/results/ + MLflow when reachable.
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AgentClient } from './client.ts';
@@ -20,8 +22,9 @@ import { assignGoal, goalDecide, goalDone, goalLabel, nextGoal, pacifistDone, RE
 import { Mlflow } from './mlflow.ts';
 import { metaParams, runMeta } from './meta.ts';
 import { encodeObs, macroPolicy } from './policy.ts';
-import { EXECUTORS, llmGoal, type Goal } from './strategist.ts';
+import { EXECUTORS, llmGoalMeta, type Goal } from './strategist.ts';
 import { r3, trajEnabled, trajRecord } from './trajlog.ts';
+import type { ClientMsg } from '../../shared/types.ts';
 
 const arg = (name: string, def: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -50,6 +53,15 @@ const LLM_PERSONAS = [
   'A ruthless conqueror who respects only strength. Extorts the weak, honors truces only while rearming.',
   'A cautious defender: walls first, then diplomacy. Offers truces widely and never breaks an oath.',
 ];
+const PROMPT_VERSION = 'strategist-v1'; // bump when the SYSTEM prompt / obs schema changes
+/** Game-minutes of warm-up after an agent's viewport is applied before its LLM
+ * decisions begin — so no decision ever runs on the pre-treatment full-world view. */
+const WARMUP_GAME_MIN = Number(arg('warmup', '20'));
+let WARMUP_MS = WARMUP_GAME_MIN * 60_000; // resolved with gameSpeed
+// Per-decision telemetry (stance, target, prompt rival-count, tokens, latency,
+// errors) — the mechanism record the earlier run lacked. One JSONL line/call.
+const DECLOG = MODE === 'llm' ? arg('declog', '') : '';
+const llmStats = { calls: 0, ok: 0, err: 0, inTok: 0, outTok: 0, cacheRead: 0, cacheWrite: 0 };
 /** Distinct uid namespace per generator process, so several swarm processes
  * (e.g. sharded across cores/machines) never collide on player identities. */
 const UID_PREFIX = arg('uidPrefix', 'swarm');
@@ -58,11 +70,19 @@ const UID_PREFIX = arg('uidPrefix', 'swarm');
 // Treated agents see a WIDE region (12°), controls a narrow one (4°) — the
 // exposure ledger then lets analysis compare adoption/trade/alliance rates
 // between arms. Assignment is stamped into the results JSON and MLflow.
-const TREAT = arg('treat', ''); // "viewport:0.5" (binary) | "viewport-dose:2,4,8,12,16"
-const TREAT_P = TREAT.startsWith('viewport:') ? Number(TREAT.split(':')[1]) : 0;
+const TREAT = arg('treat', ''); // "viewport:0.5" (saturation) | "viewport-dose:2,4,8,12,16"
+/** Binary/saturation arm. viewport:<p> makes fraction p of agents WIDE (12°),
+ * the rest NARROW (4°). p=0 (all narrow) and p=1 (all wide) are valid saturation
+ * endpoints for the multi-world design — every agent is still assigned+recorded. */
+const TREATED_MODE = TREAT.startsWith('viewport:');
+const TREAT_P = TREATED_MODE ? Number(TREAT.split(':')[1]) : 0;
 /** Dose-response mode: each agent draws one viewport radius uniformly. */
 const DOSES = TREAT.startsWith('viewport-dose:') ? TREAT.split(':')[1].split(',').map(Number) : null;
-const treatments: { uid: string; playerId: string | null; treated?: boolean; dose?: number }[] = [];
+const treatments: { uid: string; playerId: string | null; persona?: string; treated?: boolean; dose?: number }[] = [];
+/** Blocked randomization: each persona keeps a fractional accumulator so exactly
+ * ~round(count·p) of its agents are treated (fixes the pilot's 3-vs-13 imbalance),
+ * with a random phase per persona so it isn't a fixed spawn-order pattern. */
+const personaAcc = new Map<string, number>();
 /** Agent decision cadence in GAME-MINUTES (logical time). Two runs at
  * different server speeds then expose agents to the SAME number of decisions
  * per game-day — the research-validity fix for wall-clock cadence. */
@@ -115,10 +135,14 @@ interface AgentHandle {
   /** Trained-net policy when MODE === 'brain'. */
   brain?: import('./policy.ts').Policy;
   /** LLM-strategist state when MODE === 'llm'. */
+  uid?: string;
   personaHint?: string;
   llmGoal?: Goal;
   lastDecideMs?: number;
   llmDeciding?: boolean;
+  /** Real-clock time the viewport was applied — LLM decisions wait WARMUP_MS
+   * past this so no prompt is built from the pre-treatment full-world view. */
+  viewSetMs?: number;
 }
 
 const rtts: number[] = [];
@@ -127,6 +151,46 @@ let actionsErr = 0;
 let landFails = 0; // founding rejected: no room left ("Too close to …")
 let wealthGated = 0; // founding rejected by the treasury gate
 const agents: AgentHandle[] = [];
+
+/** Distinct rival empires visible in this (viewport-limited) observation — the
+ * information quantity the treatment manipulates, logged per decision. */
+function rivalCount(obs: ReturnType<AgentClient['observe']>): number {
+  const s = new Set<string>();
+  for (const c of obs.world.cities) if (c.ownerId !== obs.playerId) s.add(c.ownerId);
+  return s.size;
+}
+
+/** Execute the LLM goal. Unlike the earlier version, a 'raid' goal ROUTES the
+ * model's chosen targetPlayerId (tribute → build → attack, like Strategist),
+ * so the target the LLM picks from its viewport actually reaches behavior — the
+ * whole point of testing whether the model consumes distant information. Other
+ * stances defer to the scripted persona executor. */
+function routeLlmAction(obs: ReturnType<AgentClient['observe']>, goal: Goal | undefined, rng: () => number, mem: Memory): ClientMsg | null {
+  const stance = goal?.stance ?? 'expand';
+  const target = goal?.targetPlayerId;
+  if (stance === 'raid' && target) {
+    const city = obs.me.cities[0];
+    const theirs = obs.world.cities.filter((c) => c.ownerId === target);
+    if (city && theirs.length) {
+      if (mem[`demanded:${target}`] !== true) {
+        mem[`demanded:${target}`] = true;
+        return { type: 'diplo', toPlayerId: target, kind: 'tribute', cargo: { gold: 80 }, durationHrs: 96 };
+      }
+      const garrison = city.units.militia + city.units.knight;
+      if (garrison >= 6) {
+        return { type: 'attack', cityId: city.id, targetType: 'city', targetId: theirs[0].id, units: { militia: Math.floor(garrison / 2) }, intent: 'raid' };
+      }
+      if ((city.buildings.barracks ?? 0) >= 1 && city.unitCosts.militia.available) {
+        return { type: 'train', cityId: city.id, unit: 'militia', count: 4 };
+      }
+    }
+  }
+  return EXECUTORS[stance](obs, rng, mem);
+}
+
+function logDecision(rec: Record<string, unknown>): void {
+  if (DECLOG) appendFileSync(DECLOG, JSON.stringify(rec) + '\n');
+}
 
 async function spawnAgent(i: number) {
   const personaName = personaFor(i, DEFAULT_MIX);
@@ -137,13 +201,18 @@ async function spawnAgent(i: number) {
   const gs: GoalState | null = goalDriven
     ? { goal: assignGoal(rng), assignedAt: Date.now(), completedAt: null, opportunist: rng() < 0.5 }
     : null;
-  const treated = TREAT_P > 0 && treatRng() < TREAT_P;
+  let treated = false;
+  if (TREATED_MODE) {
+    const acc = (personaAcc.get(personaName) ?? treatRng()) + TREAT_P;
+    treated = acc >= 1;
+    personaAcc.set(personaName, treated ? acc - 1 : acc);
+  }
   const dose = DOSES ? DOSES[Math.floor(treatRng() * DOSES.length)] : undefined;
   const client = await AgentClient.connect(URL, `${UID_PREFIX}${i}`, `Bot${i}`);
-  const handle: AgentHandle = { client, stop: false, gs, mem, history: [], treated, viewR: dose ?? (TREAT_P > 0 ? (treated ? 12 : 4) : undefined) };
+  const handle: AgentHandle = { client, stop: false, gs, mem, history: [], uid: `${UID_PREFIX}${i}`, treated, viewR: dose ?? (TREATED_MODE ? (treated ? 12 : 4) : undefined) };
   if (MODE === 'brain') handle.brain = brainPolicy(`dqn:${i}`, 0xd0a1 + i * 17);
   if (MODE === 'llm') handle.personaHint = LLM_PERSONAS[i % LLM_PERSONAS.length];
-  if (TREAT_P > 0 || DOSES) treatments.push({ uid: `${UID_PREFIX}${i}`, playerId: client.playerId, ...(DOSES ? { dose } : { treated }) });
+  if (TREATED_MODE || DOSES) treatments.push({ uid: `${UID_PREFIX}${i}`, playerId: client.playerId, persona: personaName, ...(DOSES ? { dose } : { treated }) });
   agents.push(handle);
   void (async () => {
     let viewSet = false;
@@ -156,6 +225,7 @@ async function spawnAgent(i: number) {
         const r = handle.viewR ?? 4;
         client.setView(c.lat - r, c.lng - r * 1.5, c.lat + r, c.lng + r * 1.5);
         viewSet = true;
+        handle.viewSetMs = Date.now();
       }
       let action = null;
       if (handle.gs) {
@@ -187,17 +257,31 @@ async function spawnAgent(i: number) {
         action = await handle.brain!.decide(obs);
       } else if (MODE === 'llm') {
         // Slow Haiku stance (non-blocking so API latency never stalls the fast
-        // executor loop); persona executes whatever stance is currently set.
+        // executor loop). Gated on viewport warm-up so no prompt is ever built
+        // from the pre-treatment full-world view. Every call is logged.
         const nowMs = Date.now();
-        if (!handle.llmDeciding && (handle.lastDecideMs === undefined || nowMs - handle.lastDecideMs >= DECIDE_MS)) {
+        const warmedUp = handle.viewSetMs !== undefined && nowMs - handle.viewSetMs >= WARMUP_MS;
+        if (warmedUp && !handle.llmDeciding && (handle.lastDecideMs === undefined || nowMs - handle.lastDecideMs >= DECIDE_MS)) {
           handle.llmDeciding = true;
           handle.lastDecideMs = nowMs;
-          void llmGoal(LLM_API_KEY!, handle.personaHint!, obs)
-            .then((g) => { handle.llmGoal = g; })
-            .catch(() => void 0)
+          const rc = rivalCount(obs);
+          const gn = obs.now;
+          llmStats.calls++;
+          void llmGoalMeta(LLM_API_KEY!, handle.personaHint!, obs)
+            .then(({ goal, meta }) => {
+              handle.llmGoal = goal;
+              llmStats.ok++;
+              llmStats.inTok += meta.inTokens; llmStats.outTok += meta.outTokens;
+              llmStats.cacheRead += meta.cacheRead; llmStats.cacheWrite += meta.cacheWrite;
+              logDecision({ uid: handle.uid, pid: obs.playerId, treated: handle.treated, viewR: handle.viewR, t: Date.now(), gn, rivals: rc, stance: goal.stance, target: goal.targetPlayerId ?? null, ok: true, ...meta });
+            })
+            .catch((err) => {
+              llmStats.err++;
+              logDecision({ uid: handle.uid, pid: obs.playerId, treated: handle.treated, viewR: handle.viewR, t: Date.now(), gn, rivals: rc, ok: false, error: String(err?.message ?? err).slice(0, 160) });
+            })
             .finally(() => { handle.llmDeciding = false; });
         }
-        action = EXECUTORS[handle.llmGoal?.stance ?? 'expand'](obs, rng, mem);
+        action = routeLlmAction(obs, handle.llmGoal, rng, mem);
       } else {
         action = persona(obs, rng, mem);
       }
@@ -311,6 +395,7 @@ try {
     (THINK_GAME_MIN[1] * 60_000) / st.gameSpeed,
   ];
   DECIDE_MS = (DECIDE_GAME_MIN * 60_000) / st.gameSpeed;
+  WARMUP_MS = (WARMUP_GAME_MIN * 60_000) / st.gameSpeed;
   console.log(
     `cadence: ${THINK_GAME_MIN[0]}-${THINK_GAME_MIN[1]} game-min between decisions = ${Math.round(THINK_MS[0])}-${Math.round(THINK_MS[1])}ms real at ${st.gameSpeed}x (rules v${st.rulesVersion})`,
   );
@@ -514,9 +599,41 @@ for (const target of RAMP) {
 await mlflow.endRun(runId);
 const outDir = join(dirname(fileURLToPath(import.meta.url)), 'results');
 mkdirSync(outDir, { recursive: true });
-const outFile = join(outDir, `swarm-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
-writeFileSync(outFile, JSON.stringify({ meta: META, url: URL, ramp: RAMP, stageSec: STAGE_S, mode: MODE, thinkGameMin: THINK_GAME_MIN, ...(TREAT ? { treatment: TREAT, treatments } : {}), results }, null, 2));
+
+// Reproducibility manifest: exact source state (incl. uncommitted diff hash),
+// command, cadence, model, seeds — the provenance the first run lacked (it
+// stamped a commit that predated the code it ran).
+const git = (args: string[]) => { try { return execFileSync('git', args, { cwd: outDir, encoding: 'utf8' }).trim(); } catch { return ''; } };
+const head = git(['rev-parse', 'HEAD']);
+const dirtyDiff = git(['diff', 'HEAD']);
+const manifest = {
+  gitHead: head,
+  dirty: dirtyDiff.length > 0,
+  diffSha256: dirtyDiff ? createHash('sha256').update(dirtyDiff).digest('hex') : null,
+  command: process.argv.slice(1).join(' '),
+  model: MODE === 'llm' ? (process.env.STRATEGIST_MODEL ?? 'claude-haiku-4-5-20251001') : null,
+  promptVersion: MODE === 'llm' ? PROMPT_VERSION : null,
+  decideGameMin: MODE === 'llm' ? DECIDE_GAME_MIN : null,
+  warmupGameMin: MODE === 'llm' ? WARMUP_GAME_MIN : null,
+  gameSpeed: SERVER_META.gameSpeed ?? null,
+  treatSeed: '0x7e47',
+  declog: DECLOG || null,
+  llmStats: MODE === 'llm' ? llmStats : null,
+};
+const OUT = arg('out', '');
+// --out is resolved against the process CWD (like --declog / RESEARCH_LOG), so
+// an orchestrator launching from server/ and the analyzer reading from server/
+// agree on the path. Absolute paths pass through.
+const outFile = OUT
+  ? (OUT.startsWith('/') ? OUT : join(process.cwd(), OUT))
+  : join(outDir, `swarm-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+writeFileSync(outFile, JSON.stringify({ meta: META, manifest, url: URL, ramp: RAMP, stageSec: STAGE_S, mode: MODE, thinkGameMin: THINK_GAME_MIN, ...(TREAT ? { treatment: TREAT, treatments } : {}), results }, null, 2));
 console.log(`results → ${outFile}`);
+if (MODE === 'llm') {
+  const c = llmStats;
+  const cost = (c.inTok * 1 + c.cacheRead * 0.1 + c.cacheWrite * 1.25 + c.outTok * 5) / 1e6;
+  console.log(`  llm: ${c.calls} calls (${c.ok} ok / ${c.err} err), tokens in=${c.inTok} out=${c.outTok} cacheRead=${c.cacheRead} → measured cost ≈ $${cost.toFixed(3)}${DECLOG ? `, decisions → ${DECLOG}` : ''}`);
+}
 
 for (const a of agents) {
   a.stop = true;

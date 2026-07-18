@@ -76,7 +76,23 @@ Each turn you receive your situation as JSON. Choose ONE strategic stance for th
 - "defend": walls, garrison, seek truces
 Reply with ONLY a JSON object: {"stance": "...", "targetPlayerId": "... or omit", "note": "one short sentence"}.`;
 
-export async function llmGoal(apiKey: string, personaHint: string, obs: Observation): Promise<Goal> {
+/** Token/latency metadata for a single LLM decision (for cost + mechanism logs). */
+export interface GoalMeta {
+  inTokens: number;
+  outTokens: number;
+  cacheRead: number;
+  cacheWrite: number;
+  latencyMs: number;
+}
+
+/** Rich result: the goal plus per-call telemetry. `decideGoal` unwraps it for
+ * callers that only want the Goal. */
+export async function llmGoalMeta(
+  apiKey: string,
+  personaHint: string,
+  obs: Observation,
+): Promise<{ goal: Goal; meta: GoalMeta }> {
+  const started = Date.now();
   const res = await fetch(API, {
     method: 'POST',
     headers: {
@@ -96,13 +112,33 @@ export async function llmGoal(apiKey: string, personaHint: string, obs: Observat
     signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) throw new Error(`Anthropic API ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const data = (await res.json()) as { content: { type: string; text?: string }[] };
+  const data = (await res.json()) as {
+    content: { type: string; text?: string }[];
+    usage?: {
+      input_tokens?: number;
+      output_tokens?: number;
+      cache_read_input_tokens?: number;
+      cache_creation_input_tokens?: number;
+    };
+  };
   const text = data.content.find((b) => b.type === 'text')?.text ?? '';
   const match = text.match(/\{[\s\S]*\}/);
   if (!match) throw new Error(`no JSON in reply: ${text.slice(0, 120)}`);
   const goal = JSON.parse(match[0]) as Goal;
   if (!['expand', 'trade', 'raid', 'defend'].includes(goal.stance)) goal.stance = 'expand';
-  return goal;
+  const u = data.usage ?? {};
+  const meta: GoalMeta = {
+    inTokens: u.input_tokens ?? 0,
+    outTokens: u.output_tokens ?? 0,
+    cacheRead: u.cache_read_input_tokens ?? 0,
+    cacheWrite: u.cache_creation_input_tokens ?? 0,
+    latencyMs: Date.now() - started,
+  };
+  return { goal, meta };
+}
+
+export async function llmGoal(apiKey: string, personaHint: string, obs: Observation): Promise<Goal> {
+  return (await llmGoalMeta(apiKey, personaHint, obs)).goal;
 }
 
 export const EXECUTORS = { expand: farmer, trade: trader, raid: warlord, defend: turtle } as const;
