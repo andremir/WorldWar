@@ -21,7 +21,7 @@
  * analyze-multiworld.mjs.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -43,9 +43,11 @@ const BATCH = Number(arg('batch', '5'));
 const BASE_PORT = Number(arg('basePort', '3801'));
 const DECIDE = Number(arg('decide', '900'));
 const WARMUP = Number(arg('warmup', '20'));
+const MODE = arg('mode', 'llm'); // 'goals'/'brain' etc. run free (no API) — for infra testing
+const KEEP_LOGS = process.argv.includes('--keepLogs');
 
-if (!process.env.ANTHROPIC_API_KEY) {
-  console.error('Set ANTHROPIC_API_KEY (source server/.env).');
+if (MODE === 'llm' && !process.env.ANTHROPIC_API_KEY && !process.env.META_API_KEY) {
+  console.error('Set ANTHROPIC_API_KEY or META_API_KEY (source server/.env).');
   process.exit(1);
 }
 
@@ -90,10 +92,14 @@ async function runWorld(w) {
   // whole tree (worker threads + gateway children). Killing just the parent
   // orphaned those workers, and they piled up across batches until batch 3's
   // servers couldn't start — the deterministic 3rd-batch failure.
+  const srvLog = openSync(join(SERVER_DIR, rel(`${EXP}-w${w.idx}-server.log`)), 'w');
   const server = spawn('npx', ['tsx', 'src/index.ts'], {
     cwd: SERVER_DIR,
-    env: { ...process.env, RESEARCH: '1', RESEARCH_LOG: ledger, ALLOW_TEST_AUTH: '1', GAME_SPEED: String(SPEED), PORT: String(port), STATS_PORT: String(statsPort) },
-    stdio: 'ignore',
+    // NO_SAVE + a per-world WAL: each server loads the shared snapshot read-only
+    // and never writes world.json/wal.log, so concurrent worlds can't corrupt
+    // each other's saves (the real cause of the batch-startup failures).
+    env: { ...process.env, RESEARCH: '1', RESEARCH_LOG: ledger, ALLOW_TEST_AUTH: '1', NO_SAVE: '1', WAL_FILE: join(SERVER_DIR, rel(`${EXP}-w${w.idx}-wal.log`)), GAME_SPEED: String(SPEED), PORT: String(port), STATS_PORT: String(statsPort) },
+    stdio: ['ignore', srvLog, srvLog],
     detached: true,
   });
   running.add(server);
@@ -105,7 +111,7 @@ async function runWorld(w) {
   }
 
   const swarm = spawn('npx', ['tsx', 'agents/swarm.ts',
-    '--url', `ws://localhost:${port}`, '--mode', 'llm',
+    '--url', `ws://localhost:${port}`, '--mode', MODE,
     '--ramp', String(AGENTS), '--stage', String(STAGE),
     '--treat', `viewport:${w.sat}`, '--decide', String(DECIDE), '--warmup', String(WARMUP),
     '--uidPrefix', `${EXP}w${w.idx}_`, '--declog', declog, '--out', runOut,
@@ -121,8 +127,11 @@ async function runWorld(w) {
   killTree('SIGKILL'); // kill the whole group so no worker thread lingers
   await Promise.race([serverGone.then(() => true), sleep(6000).then(() => false)]);
   running.delete(server);
+  try { closeSync(srvLog); } catch { /* already gone */ }
   await sleep(1500); // let the ledger flush before the next batch reuses resources
   const ok = existsSync(join(SERVER_DIR, runOut));
+  if (ok && !KEEP_LOGS) { try { rmSync(join(SERVER_DIR, rel(`${EXP}-w${w.idx}-server.log`))); } catch { /* */ } }
+  for (const f of [`${EXP}-w${w.idx}-wal.log`, `${EXP}-w${w.idx}-wal.log.bak`]) { try { rmSync(join(SERVER_DIR, rel(f))); } catch { /* not there */ } }
   console.log(`  ${tag}: done${ok ? '' : ' (NO run file!)'}`);
   return { ...w, ok, port, ledger, runOut, declog };
 }

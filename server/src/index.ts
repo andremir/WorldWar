@@ -55,6 +55,11 @@ const GATEWAYS = Math.max(1, Number(process.env.GATEWAYS ?? 2));
 const PATH_WORKERS = Math.max(0, Number(process.env.PATH_WORKERS ?? 2));
 const DATA_DIR = join(SRC_DIR, '..', 'data');
 const SAVE_FILE = process.env.WORLD_FILE ?? join(DATA_DIR, 'world.json');
+// Ephemeral/research servers (NO_SAVE=1) load the snapshot read-only and never
+// persist. Without this, many concurrent servers sharing the default
+// data/world.json race on the save/rotate and corrupt it, so later servers
+// refuse to boot ("corrupted saves") — the multi-world batch-startup failure.
+const NO_SAVE = process.env.NO_SAVE === '1';
 
 /** Newest world schema this build reads/writes. */
 const WORLD_SCHEMA_V = 1;
@@ -162,7 +167,7 @@ function migrateWorld(world: World, file: string): World {
 mkdirSync(DATA_DIR, { recursive: true });
 let saveInFlight = false;
 let saveWorker: Worker | null = null;
-try {
+if (!NO_SAVE) try {
   saveWorker = new Worker(join(SRC_DIR, 'saveworker.ts'), { execArgv: ['--import', 'tsx'] });
   saveWorker.on('message', (m: { ok: boolean; error?: string }) => {
     saveInFlight = false;
@@ -192,6 +197,7 @@ function syncReceipts(world: World) {
 }
 
 function saveWorld(world: World) {
+  if (NO_SAVE) return;
   syncReceipts(world);
   if (saveInFlight) return;
   if (!saveWorker) return saveWorldSync(world);
@@ -200,6 +206,7 @@ function saveWorld(world: World) {
 }
 
 function saveWorldSync(world: World) {
+  if (NO_SAVE) return;
   syncReceipts(world);
   const tmp = SAVE_FILE + '.tmp';
   writeFileSync(tmp, JSON.stringify(world));

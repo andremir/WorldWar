@@ -378,12 +378,24 @@ weaponizes information, a stronger LLM policy pacifies with it. Caveats: one
 model (Haiku), one action design, 15 worlds; the diplo/alliance world-level
 (spillover) effects are not significant — only the direct within-world effects
 are. Manipulation real (710 vs 297 rivals). Measured decision cost $26.73 (1
-error / 1556 calls); the true spend was higher — a multi-world orchestrator bug
-(servers past the first batch intermittently fail to bind under sustained load,
-even after group-kill teardown) forced the high-saturation worlds to be run as
-fresh single batches and merged; the merge is valid since worlds are independent
-units. That orchestrator fragility is the main open engineering debt. Committed
-artifacts: exposure8full-analysis.json, exposure8full-manifest.json.
+error / 1556 calls); the true spend was higher because a multi-world
+orchestrator bug forced the high-saturation worlds to be run as fresh single
+batches and merged (valid — worlds are independent units). **That bug is now
+fixed** (see below), so a clean single powered run is possible going forward.
+Committed artifacts: exposure8full-analysis.json, exposure8full-manifest.json.
+
+**Multi-world orchestrator root-cause fix (2026-07-18).** The "servers past the
+first batch fail to start" failures were misdiagnosed twice as resource
+exhaustion (longer timeouts, process-group teardown — neither helped). Capturing
+the server logs (previously `stdio: 'ignore'`) revealed the truth: every world's
+server read/wrote the SAME default `data/world.json`, so concurrent saves raced
+on the tmp→snapshot→.bak rotate and corrupted it, and the next server refused to
+boot over "corrupted saves." Fix: a `NO_SAVE=1` server flag (ephemeral research
+servers load the snapshot read-only and never persist) plus a per-world
+`WAL_FILE`; the orchestrator sets both and now captures per-world server logs.
+Verified free in `--mode goals`: 9/9 worlds start across 3 batches (was 6/9),
+and the canonical world.json is left untouched. `run-multiworld.mjs` also gained
+a `--mode` passthrough so infra can be tested without spending on the API.
 
 ## Research ideas this unlocks
 
