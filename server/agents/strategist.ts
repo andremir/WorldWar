@@ -13,9 +13,25 @@ import { AgentClient, type Observation } from './client.ts';
 import { farmer, trader, turtle, warlord, type Memory, type Rng } from './personas.ts';
 
 export interface Goal {
+  /** Economic default — what the agent does when it isn't busy with a specific
+   * diplomatic or military intent below. */
   stance: 'expand' | 'trade' | 'raid' | 'defend';
-  /** For 'raid': who to pressure (playerId from the observation). */
+  /** Legacy: who to pressure. Still honored; `war.targetPlayerId` supersedes. */
   targetPlayerId?: string;
+  /** A concrete diplomatic move toward a NAMED rival (playerId from the obs) —
+   * the story-generating choices the old 4-stance adapter threw away. */
+  diplomacy?: {
+    action: 'tribute' | 'truce' | 'peace' | 'ally' | 'none';
+    targetPlayerId?: string;
+  };
+  /** A concrete war intent: build force and strike a NAMED rival's city.
+   * conquer takes it, sack demolishes it, raid loots it. */
+  war?: {
+    targetPlayerId?: string;
+    intent?: 'raid' | 'sack' | 'conquer';
+  };
+  /** How to answer incoming proposals this period. */
+  proposals?: 'accept' | 'reject' | 'shrewd';
   /** One-line reasoning, kept for the narrative log. */
   note?: string;
 }
@@ -80,13 +96,19 @@ export function encodeObservation(obs: Observation): string {
 }
 
 const SYSTEM = `You are the ruler of an empire in WorldWar, a persistent strategy game on a real Earth map.
-Mechanics: cities produce food/wood/stone/gold; outposts harvest map nodes; caravans (raidable) haul goods; roads speed them; armies raid/sack/conquer cities; navies need harbors. Diplomacy: you can demand tribute, offer truces or permanent peace; attacking under a truce brands you OATHBREAKER publicly. Tribute deals auto-ship goods to the demander.
-Each turn you receive your situation as JSON. Choose ONE strategic stance for the coming period:
-- "expand": grow economy, claim nodes, settle
-- "trade": link cities, build routes and ships
-- "raid": pressure a rival (set targetPlayerId) with raids or tribute demands
-- "defend": walls, garrison, seek truces
-Reply with ONLY a JSON object: {"stance": "...", "targetPlayerId": "... or omit", "note": "one short sentence"}.`;
+Mechanics: cities produce food/wood/stone/gold; outposts harvest map nodes; caravans (raidable) haul goods; roads speed them; armies raid (loot) / sack (demolish) / conquer (seize) enemy cities; navies need harbors. Diplomacy: demand tribute, offer a truce or permanent peace, or forge an alliance; attacking a rival you hold a truce with brands you OATHBREAKER publicly. Tribute deals auto-ship goods to the demander.
+
+Each turn you get your situation as JSON (your cities, your relations, incoming proposals, and nearby RIVALS with their playerId, distance, and whether they are oathbreakers). Decide your empire's policy for the coming period — not just a mood, but WHO you act on. Be opportunistic and dramatic: extort the weak, ally against a shared threat, betray when it pays, punish oathbreakers, sue for peace when losing.
+
+Reply with ONLY a JSON object with these fields (omit what you don't want):
+{
+  "stance": "expand" | "trade" | "raid" | "defend",   // your baseline economic posture
+  "diplomacy": { "action": "tribute"|"truce"|"peace"|"ally"|"none", "targetPlayerId": "<a rival's playerId>" },
+  "war": { "targetPlayerId": "<a rival's playerId>", "intent": "raid"|"sack"|"conquer" },
+  "proposals": "accept" | "reject" | "shrewd",   // how to answer incoming offers
+  "note": "one short sentence of reasoning"
+}
+Name real playerIds from the rivals list. Pick war OR diplomacy toward a given rival, not both. If you have nothing pointed to do, just set a stance.`;
 
 /** Token/latency metadata for a single LLM decision (for cost + mechanism logs). */
 export interface GoalMeta {

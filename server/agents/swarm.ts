@@ -160,32 +160,68 @@ function rivalCount(obs: ReturnType<AgentClient['observe']>): number {
   return s.size;
 }
 
-/** Execute the LLM goal. Unlike the earlier version, a 'raid' goal ROUTES the
- * model's chosen targetPlayerId (tribute → build → attack, like Strategist),
- * so the target the LLM picks from its viewport actually reaches behavior — the
- * whole point of testing whether the model consumes distant information. Other
- * stances defer to the scripted persona executor. */
+const cargoTotal = (c?: Partial<Record<string, number>> | null): number =>
+  c ? Object.values(c).reduce((s: number, x) => s + (x ?? 0), 0) : 0;
+
+/** Faithfully execute the LLM's RICH goal — the story-generating choices the old
+ * 4-stance adapter discarded. Priority: (1) answer incoming proposals per policy,
+ * (2) a named diplomatic move (tribute/truce/peace/ally), (3) a named war intent
+ * (build force → raid/sack/conquer that specific rival), (4) else the stance's
+ * economy persona. Each pointed move is de-duped in memory so it fires once, not
+ * every tick. Targets are the model's own playerId picks from its viewport. */
 function routeLlmAction(obs: ReturnType<AgentClient['observe']>, goal: Goal | undefined, rng: () => number, mem: Memory): ClientMsg | null {
-  const stance = goal?.stance ?? 'expand';
-  const target = goal?.targetPlayerId;
-  if (stance === 'raid' && target) {
-    const city = obs.me.cities[0];
-    const theirs = obs.world.cities.filter((c) => c.ownerId === target);
-    if (city && theirs.length) {
-      if (mem[`demanded:${target}`] !== true) {
-        mem[`demanded:${target}`] = true;
-        return { type: 'diplo', toPlayerId: target, kind: 'tribute', cargo: { gold: 80 }, durationHrs: 96 };
+  const city = obs.me.cities[0];
+
+  // (1) Incoming proposals.
+  const inc = obs.me.diplo.incoming?.[0];
+  if (inc) {
+    const pol = goal?.proposals ?? 'shrewd';
+    const accept =
+      pol === 'accept' ? true
+      : pol === 'reject' ? false
+      : inc.kind === 'peace' || inc.kind === 'truce' || (inc.kind === 'tribute' && cargoTotal(inc.cargo as Record<string, number> | null) <= 80); // shrewd
+    return { type: 'diploRespond', proposalId: inc.id, accept };
+  }
+
+  // (2) A pointed diplomatic move toward a named rival.
+  const dip = goal?.diplomacy;
+  if (city && dip && dip.action && dip.action !== 'none') {
+    if (dip.action === 'ally') {
+      if (!obs.me.alliance && mem.allianceMade !== true) {
+        mem.allianceMade = true;
+        const tag = obs.me.name.replace(/[^A-Za-z]/g, '').slice(0, 4).toUpperCase() || 'ALLY';
+        return { type: 'allianceCreate', name: `League of ${obs.me.name}`, tag };
       }
-      const garrison = city.units.militia + city.units.knight;
-      if (garrison >= 6) {
-        return { type: 'attack', cityId: city.id, targetType: 'city', targetId: theirs[0].id, units: { militia: Math.floor(garrison / 2) }, intent: 'raid' };
-      }
-      if ((city.buildings.barracks ?? 0) >= 1 && city.unitCosts.militia.available) {
-        return { type: 'train', cityId: city.id, unit: 'militia', count: 4 };
+    } else if (dip.targetPlayerId) {
+      const key = `dip:${dip.action}:${dip.targetPlayerId}`;
+      if (mem[key] !== true) {
+        mem[key] = true;
+        if (dip.action === 'tribute') return { type: 'diplo', toPlayerId: dip.targetPlayerId, kind: 'tribute', cargo: { gold: 80 }, durationHrs: 96 };
+        if (dip.action === 'truce') return { type: 'diplo', toPlayerId: dip.targetPlayerId, kind: 'truce', durationHrs: 168 };
+        if (dip.action === 'peace') return { type: 'diplo', toPlayerId: dip.targetPlayerId, kind: 'peace' };
       }
     }
   }
-  return EXECUTORS[stance](obs, rng, mem);
+
+  // (3) A pointed war intent (war.target supersedes the legacy raid target).
+  const warTarget = goal?.war?.targetPlayerId ?? (goal?.stance === 'raid' ? goal?.targetPlayerId : undefined);
+  if (city && warTarget) {
+    const theirs = obs.world.cities.filter((c) => c.ownerId === warTarget);
+    if (theirs.length) {
+      const intent = goal?.war?.intent ?? 'raid';
+      const need = intent === 'conquer' ? 12 : intent === 'sack' ? 9 : 6;
+      const garrison = city.units.militia + city.units.knight;
+      if (garrison >= need) {
+        const commit = Math.floor(garrison * (intent === 'conquer' ? 0.9 : 0.5));
+        return { type: 'attack', cityId: city.id, targetType: 'city', targetId: theirs[0].id, units: { militia: commit }, intent };
+      }
+      // Not enough force yet — warlord builds barracks / trains toward it.
+      return EXECUTORS.raid(obs, rng, mem);
+    }
+  }
+
+  // (4) Economic baseline.
+  return EXECUTORS[goal?.stance ?? 'expand'](obs, rng, mem);
 }
 
 function logDecision(rec: Record<string, unknown>): void {
@@ -273,7 +309,7 @@ async function spawnAgent(i: number) {
               llmStats.ok++;
               llmStats.inTok += meta.inTokens; llmStats.outTok += meta.outTokens;
               llmStats.cacheRead += meta.cacheRead; llmStats.cacheWrite += meta.cacheWrite;
-              logDecision({ uid: handle.uid, pid: obs.playerId, treated: handle.treated, viewR: handle.viewR, t: Date.now(), gn, rivals: rc, stance: goal.stance, target: goal.targetPlayerId ?? null, ok: true, ...meta });
+              logDecision({ uid: handle.uid, pid: obs.playerId, treated: handle.treated, viewR: handle.viewR, t: Date.now(), gn, rivals: rc, stance: goal.stance, target: goal.targetPlayerId ?? null, diplo: goal.diplomacy?.action ?? null, diploTarget: goal.diplomacy?.targetPlayerId ?? null, warTarget: goal.war?.targetPlayerId ?? null, warIntent: goal.war?.intent ?? null, proposals: goal.proposals ?? null, ok: true, ...meta });
             })
             .catch((err) => {
               llmStats.err++;
