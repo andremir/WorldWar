@@ -163,6 +163,15 @@ function rivalCount(obs: ReturnType<AgentClient['observe']>): number {
 const cargoTotal = (c?: Partial<Record<string, number>> | null): number =>
   c ? Object.values(c).reduce((s: number, x) => s + (x ?? 0), 0) : 0;
 
+/** A stable, near-unique alliance tag from the playerId, matching the server's
+ * /^[A-Z0-9]{2,4}$/ rule — avoids the tag collisions that made most creates fail. */
+function uniqTag(pid: string): string {
+  let h = 0;
+  for (const ch of pid) h = (Math.imul(h, 31) + ch.charCodeAt(0)) >>> 0;
+  const s = h.toString(36).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return (s.slice(0, 4) || `A${h % 900 + 100}`).slice(0, 4);
+}
+
 /** Faithfully execute the LLM's RICH goal — the story-generating choices the old
  * 4-stance adapter discarded. Priority: (1) answer incoming proposals per policy,
  * (2) a named diplomatic move (tribute/truce/peace/ally), (3) a named war intent
@@ -187,10 +196,15 @@ function routeLlmAction(obs: ReturnType<AgentClient['observe']>, goal: Goal | un
   const dip = goal?.diplomacy;
   if (city && dip && dip.action && dip.action !== 'none') {
     if (dip.action === 'ally') {
-      if (!obs.me.alliance && mem.allianceMade !== true) {
-        mem.allianceMade = true;
-        const tag = obs.me.name.replace(/[^A-Za-z]/g, '').slice(0, 4).toUpperCase() || 'ALLY';
-        return { type: 'allianceCreate', name: `League of ${obs.me.name}`, tag };
+      if (!obs.me.alliance) {
+        // Prefer JOINING an existing alliance (real banding-together) over
+        // founding a solo one; only found if none has room.
+        const joinable = obs.world.alliances.filter((a) => a.members < 20).sort((a, b) => b.members - a.members)[0];
+        if (joinable) return { type: 'allianceJoin', allianceId: joinable.id };
+        if (mem.allianceMade !== true) {
+          mem.allianceMade = true;
+          return { type: 'allianceCreate', name: `League of ${obs.me.name}`.slice(0, 24), tag: uniqTag(obs.playerId) };
+        }
       }
     } else if (dip.targetPlayerId) {
       const key = `dip:${dip.action}:${dip.targetPlayerId}`;
@@ -300,6 +314,7 @@ async function spawnAgent(i: number) {
         if (warmedUp && !handle.llmDeciding && (handle.lastDecideMs === undefined || nowMs - handle.lastDecideMs >= DECIDE_MS)) {
           handle.llmDeciding = true;
           handle.lastDecideMs = nowMs;
+          client.requestLeaderboard(); // refresh joinable-alliance list for the executor
           const rc = rivalCount(obs);
           const gn = obs.now;
           llmStats.calls++;

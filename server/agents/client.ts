@@ -37,6 +37,8 @@ export interface Observation {
     caravans: CaravanView[];
     roads: RoadView[];
     playerCount: number;
+    /** Joinable alliances (from the last leaderboard fetch). */
+    alliances: { id: string; name: string; tag: string; members: number }[];
   };
 }
 
@@ -70,6 +72,7 @@ export class AgentClient {
     caravans: new Map<string, CaravanView>(),
     roads: [] as RoadView[],
     playerCount: 0,
+    alliances: [] as { id: string; name: string; tag: string; members: number }[],
   };
   private pending = new Map<string, Pending>();
   private aidSeq = 0;
@@ -156,11 +159,18 @@ export class AgentClient {
       for (const id of msg.remove.caravans ?? []) this.store.caravans.delete(id);
       if (msg.roads) this.store.roads = msg.roads;
       this.store.playerCount = msg.playerCount;
+    } else if (msg.type === 'leaderboard') {
+      this.store.alliances = msg.alliances;
     } else if (msg.type === 'error') {
       // Uncorrelated error (auth/view or legacy path) — count it, but never
       // attribute it to a pending action; acks own that correlation.
       this.stats.errors++;
     }
+  }
+
+  /** Ask the server for the leaderboard (populates observe().world.alliances). */
+  requestLeaderboard() {
+    if (this.ws.readyState === this.ws.OPEN) this.ws.send(JSON.stringify({ type: 'leaderboard' }));
   }
 
   private flushPending(reason: string) {
@@ -255,6 +265,7 @@ export class AgentClient {
         caravans: [...this.store.caravans.values()],
         roads: this.store.roads,
         playerCount: this.store.playerCount,
+        alliances: this.store.alliances,
       },
     };
   }
