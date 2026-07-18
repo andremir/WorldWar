@@ -297,6 +297,40 @@ diplo z = 4.78 exactly; measures diplo/alliance/trades/battle only, the real
 research-ledger kinds). Artifacts: exposure5-{ledger,summary}.json,
 exposure5-pilot-{ledger,summary}.json, swarm-*.json run files.
 
+**Exposure experiment #6 (2026-07-17): corrected multi-world design — harness
+validated, science underpowered.** Rebuilt to answer #5's four open problems.
+Five INDEPENDENT worlds (separate servers, no cross-world interference), each at
+a randomized viewport-saturation (0 / 25 / 50 / 75 / 100% of agents wide), 20
+Haiku agents each. Fixes carried by the new harness: the LLM's chosen
+targetPlayerId is now ROUTED (raid → tribute → attack), viewports are applied +
+warmed up before any prompt, every decision is logged (stance/target/rival-count/
+tokens/latency/errors), treatment is persona-blocked, and a manifest records the
+clean commit + measured cost. Analysis treats the WORLD as the unit of
+randomization: world-level slope with a permutation p-value (no within-world
+independence assumed), plus cluster-SE direct effect and spillover.
+
+Result at this (deliberately minimal, ~$8) scale: **no effect on anything, and
+the harness works.** World-level diplomacy density is flat at 25% across every
+saturation 0→100% (perm_p = 1) — making more of the world information-rich
+changed nothing. The within-world direct effect is +8 pts but swings −7 to +25
+across the three mixed worlds (95% CI [−10, +27], p = 0.36); spillover null;
+alliances/trades/battles had zero events at 20 agents × 500 s. Two things the
+now-working decision log shows: (a) the manipulation is real — wide agents
+carried **723 rival cities** in their prompts vs **306** for narrow (~2.4×,
+~24 k vs ~10 k tokens); (b) Haiku nonetheless chose only *expand* (78%) or
+*defend* (22%), **never raid or trade** in 460 calls, so the target-routing path
+never even activated and the stance mix barely moved between arms. That is the
+same story as #5 — the coarse-stance channel doesn't convert the information
+difference into different strategy — now with the interference, provenance, and
+mechanism gaps closed. Caveat: 5 worlds × 1 rep is far too few for real power;
+scale reps/agents/duration for an inferential claim. Debugging note: the first
+two sweeps silently produced 4/5 dead worlds (a port-collision + a
+gameSpeed-fallback bug) — caught only because the decision log came up empty,
+which is exactly why #4's "log everything" mattered. New tools:
+`run-multiworld.mjs`, `analyze-multiworld.mjs`. Committed artifacts:
+exposure6-analysis.json, exposure6-manifest.json (per-world ledgers/decisions/
+run files are local, git-ignored like all prior ledgers).
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?

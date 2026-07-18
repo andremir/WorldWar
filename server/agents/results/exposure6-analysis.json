@@ -1,0 +1,131 @@
+{
+  "exp": "exposure6",
+  "worlds_used": 5,
+  "by_outcome": {
+    "diplo_propose": {
+      "world_effect": {
+        "slope": 0,
+        "se": 0,
+        "t": 0,
+        "perm_p": 1,
+        "n_worlds": 5
+      },
+      "spillover_narrow": {
+        "slope": -0.1222222222222222,
+        "se": 0.1263934675605322,
+        "perm_p": 0.4957008598280344,
+        "n_worlds": 4
+      },
+      "direct_effect": {
+        "mean_diff": 0.08417508417508418,
+        "cluster_se": 0.0925576916164399,
+        "ci95": [
+          -0.09723799139313802,
+          0.2655881597433064
+        ],
+        "z": 0.9094337024296875,
+        "p": 0.36312118720621056,
+        "n_worlds": 3
+      }
+    },
+    "alliance": {
+      "world_effect": {
+        "slope": 0,
+        "se": 0,
+        "t": 0,
+        "perm_p": 1,
+        "n_worlds": 5
+      },
+      "spillover_narrow": {
+        "slope": 0,
+        "se": 0,
+        "perm_p": 1,
+        "n_worlds": 4
+      },
+      "direct_effect": {
+        "mean_diff": 0,
+        "cluster_se": 0,
+        "ci95": [
+          0,
+          0
+        ],
+        "z": 0,
+        "p": 0.9999999989999999,
+        "n_worlds": 3
+      }
+    },
+    "trades": {
+      "world_effect": {
+        "slope": 0,
+        "se": 0,
+        "t": 0,
+        "perm_p": 1,
+        "n_worlds": 5
+      },
+      "spillover_narrow": {
+        "slope": 0,
+        "se": 0,
+        "perm_p": 1,
+        "n_worlds": 4
+      },
+      "direct_effect": {
+        "mean_diff": 0,
+        "cluster_se": 0,
+        "ci95": [
+          0,
+          0
+        ],
+        "z": 0,
+        "p": 0.9999999989999999,
+        "n_worlds": 3
+      }
+    },
+    "battle": {
+      "world_effect": {
+        "slope": 0,
+        "se": 0,
+        "t": 0,
+        "perm_p": 1,
+        "n_worlds": 5
+      },
+      "spillover_narrow": {
+        "slope": 0,
+        "se": 0,
+        "perm_p": 1,
+        "n_worlds": 4
+      },
+      "direct_effect": {
+        "mean_diff": 0,
+        "cluster_se": 0,
+        "ci95": [
+          0,
+          0
+        ],
+        "z": 0,
+        "p": 0.9999999989999999,
+        "n_worlds": 3
+      }
+    }
+  },
+  "mechanism": {
+    "calls": 460,
+    "ok": 460,
+    "err": 0,
+    "inTok": 7716661,
+    "outTok": 22630,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "stance_wide": {
+      "expand": 178,
+      "defend": 59
+    },
+    "stance_narrow": {
+      "expand": 180,
+      "defend": 43
+    },
+    "mean_rivals_wide": 723.4008438818565,
+    "mean_rivals_narrow": 306.0627802690583,
+    "measured_cost_usd": 7.829811
+  },
+  "caveat": "World is the unit of randomization; world-effect perm_p is assignment-based (no within-world independence assumed). direct_effect cluster_se uses between-world spread. Small #worlds → wide intervals; scale reps for power."
+}
