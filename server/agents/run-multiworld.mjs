@@ -62,7 +62,7 @@ function waitExit(child) {
   return new Promise((resolve) => child.on('exit', (code) => resolve(code ?? 0)));
 }
 
-async function waitServerReady(statsPort, timeoutMs = 20000) {
+async function waitServerReady(statsPort, timeoutMs = 60000) {
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
     try {
@@ -108,7 +108,14 @@ async function runWorld(w) {
   console.log(`  ${tag}: started (port ${port})`);
   await waitExit(swarm);
   running.delete(swarm);
-  server.kill('SIGTERM'); running.delete(server);
+  // Fully tear the server down (it spawns worker threads) and WAIT for it to
+  // exit — a lingering server starves the next batch's startup (the bug that
+  // killed batch 3: new servers couldn't bind within the readiness window).
+  const serverGone = waitExit(server);
+  server.kill('SIGTERM');
+  const killed = await Promise.race([serverGone.then(() => true), sleep(6000).then(() => false)]);
+  if (!killed) server.kill('SIGKILL');
+  running.delete(server);
   await sleep(1500); // let the ledger flush before the next batch reuses resources
   const ok = existsSync(join(SERVER_DIR, runOut));
   console.log(`  ${tag}: done${ok ? '' : ' (NO run file!)'}`);
@@ -123,6 +130,7 @@ for (let i = 0; i < worlds.length; i += BATCH) {
   console.log(`batch ${i / BATCH + 1}/${Math.ceil(worlds.length / BATCH)}: worlds ${batch.map((w) => w.idx).join(',')}`);
   const done = await Promise.all(batch.map(runWorld));
   results.push(...done);
+  if (i + BATCH < worlds.length) await sleep(5000); // settle between batches so servers fully release resources
 }
 
 const manifest = {
