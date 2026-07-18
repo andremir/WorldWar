@@ -331,6 +331,31 @@ which is exactly why #4's "log everything" mattered. New tools:
 exposure6-analysis.json, exposure6-manifest.json (per-world ledgers/decisions/
 run files are local, git-ignored like all prior ledgers).
 
+**Action-space upgrade + exposure experiment #7 (2026-07-17): a world that
+actually plays.** #6's post-mortem said the real bottleneck was the adapter, not
+the model — the LLM only ever picked expand/defend because that's all the
+4-stance wrapper let it express. So `--mode llm` was rebuilt to let the model
+name concrete, targeted intents — diplomacy {tribute|truce|peace|ally, target},
+war {target, raid|sack|conquer}, and how to answer proposals — carried out by a
+faithful executor; alliances now form by JOINING (client tracks the leaderboard;
+"ally" joins the largest bloc, unique tags on create). Single-world validation
+(24 Haiku agents): the model uses the whole vocabulary — all four stances,
+tribute 175 / truce 328 / ally 58 / peace 28 across 589 named targets, conquer
+intents — and the ledger came alive: **83 diplomacy proposals, a 6-member
+alliance, 22 battles** where the old adapter produced ~0-2. #7 then re-ran the
+5-world saturation sweep on this living system. Every world now behaves
+(diplomacy 31-39, alliances 2-4, battles 0-27 per world). First exposure signal
+with something real to measure — all underpowered at 5 worlds × 1 rep, but the
+point estimates lean the same way: wider viewports → marginally **less**
+diplomacy-proposing (world-slope −0.12, perm p 0.10) and **less** war (battle
+direct effect −0.06 pt, p 0.07; the two highest-saturation worlds had zero
+battles) and slightly more allying (n.s.). Suggestive "more information → more
+cautious, less violent," opposite to the trained DQN's information-hunger and
+needing a powered run to confirm. Manipulation real (723 vs 306 rivals);
+measured cost $6.31. Trades stay inert — there is no market-order intent, only
+diplo/war/alliance. Committed artifacts: exposure7-analysis.json,
+exposure7-manifest.json.
+
 ## Research ideas this unlocks
 
 - Logistics emergence: do agents rediscover connector-road hubs and chokepoints (Gibraltar, Suez)?

@@ -1,0 +1,64 @@
+{
+  "exp": "exposure7",
+  "sats": [
+    0,
+    0.25,
+    0.5,
+    0.75,
+    1
+  ],
+  "reps": 1,
+  "agents": 20,
+  "stageSec": 400,
+  "gameSpeed": 600,
+  "decideGameMin": 900,
+  "warmupGameMin": 20,
+  "basePort": 3801,
+  "worlds": [
+    {
+      "idx": 0,
+      "sat": 0,
+      "rep": 0,
+      "ok": true,
+      "runOut": "agents/results/exposure7-w0-run.json",
+      "ledger": "agents/results/exposure7-w0-ledger.jsonl",
+      "declog": "agents/results/exposure7-w0-decisions.jsonl"
+    },
+    {
+      "idx": 1,
+      "sat": 0.25,
+      "rep": 0,
+      "ok": true,
+      "runOut": "agents/results/exposure7-w1-run.json",
+      "ledger": "agents/results/exposure7-w1-ledger.jsonl",
+      "declog": "agents/results/exposure7-w1-decisions.jsonl"
+    },
+    {
+      "idx": 2,
+      "sat": 0.5,
+      "rep": 0,
+      "ok": true,
+      "runOut": "agents/results/exposure7-w2-run.json",
+      "ledger": "agents/results/exposure7-w2-ledger.jsonl",
+      "declog": "agents/results/exposure7-w2-decisions.jsonl"
+    },
+    {
+      "idx": 3,
+      "sat": 0.75,
+      "rep": 0,
+      "ok": true,
+      "runOut": "agents/results/exposure7-w3-run.json",
+      "ledger": "agents/results/exposure7-w3-ledger.jsonl",
+      "declog": "agents/results/exposure7-w3-decisions.jsonl"
+    },
+    {
+      "idx": 4,
+      "sat": 1,
+      "rep": 0,
+      "ok": true,
+      "runOut": "agents/results/exposure7-w4-run.json",
+      "ledger": "agents/results/exposure7-w4-ledger.jsonl",
+      "declog": "agents/results/exposure7-w4-decisions.jsonl"
+    }
+  ]
+}
