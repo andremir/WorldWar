@@ -621,7 +621,8 @@ input[type='text'] {
 
 /* ---- admin panel ---- */
 
-#admin-overlay {
+#admin-overlay,
+#help-overlay {
   position: fixed;
   inset: 0;
   z-index: 2500;

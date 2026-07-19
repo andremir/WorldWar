@@ -520,6 +520,13 @@ $('#board-overlay').addEventListener('click', (e) => {
   if (e.target === $('#board-overlay')) $('#board-overlay').classList.add('hidden');
 });
 
+// How-to-play panel (static content in index.html).
+$('#help-btn').addEventListener('click', () => $('#help-overlay').classList.remove('hidden'));
+$('#help-close').addEventListener('click', () => $('#help-overlay').classList.add('hidden'));
+$('#help-overlay').addEventListener('click', (e) => {
+  if (e.target === $('#help-overlay')) $('#help-overlay').classList.add('hidden');
+});
+
 function renderBoard(msg: LeaderboardMsg) {
   const inAlliance = !!state?.me.alliance;
   const rows = msg.rows

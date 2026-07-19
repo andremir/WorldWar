@@ -19,6 +19,7 @@
         <span class="spacer"></span>
         <span class="dim"><b id="player-count">0</b> empires online-world</span>
         <span class="dim account" id="account-email" title="Signed in"></span>
+        <button id="help-btn" class="link" title="How to play">❓ How to play</button>
         <button id="board-btn" class="link" title="Leaderboard">🏆</button>
         <button id="music-btn" title="Music on/off">🎵</button>
         <button id="admin-btn" class="link hidden" title="Usage stats">🛠 Admin</button>
@@ -61,6 +62,101 @@
             <button id="board-close" class="link">✕ Close</button>
           </div>
           <div id="board-body"><p class="dim">Loading…</p></div>
+        </div>
+      </div>
+
+      <div id="help-overlay" class="hidden">
+        <div class="admin-card" style="width:min(760px,94vw)">
+          <div class="admin-head">
+            <h2>🌍 How to play</h2>
+            <span class="spacer"></span>
+            <button id="help-close" class="link">✕ Close</button>
+          </div>
+          <div id="help-body" style="max-height:72vh;overflow-y:auto;line-height:1.5">
+            <p>Everyone plays on <b>one shared, real Earth map</b>. Found an empire, grow an
+              economy, run supply lines across real geography, and deal with your neighbors —
+              by trade, tribute, treaty, or war. There's no single "win screen": climb the
+              <b>🏆 leaderboard</b> by building the strongest, richest empire. Everything runs
+              in <b>real time</b> (about one game hour per real minute) and keeps going while you're away.</p>
+
+            <h3>1. Get started</h3>
+            <ul>
+              <li><b>Found your capital</b> — click any <b>land</b> tile (not sea, not on top of another empire).</li>
+              <li>Coastal cities can build ships; inland capitals are safer from sea invasions; near resource nodes = a faster economy.</li>
+              <li>Your empire is tied to your account, so you can leave and return on any device.</li>
+            </ul>
+
+            <h3>2. City &amp; economy</h3>
+            <p>Four resources: <b>🌾 food, 🪵 wood, 🪨 stone, 🪙 gold</b> — income accrues automatically. Build &amp; upgrade:</p>
+            <ul>
+              <li>🏛 <b>Town Hall</b> — raises storage cap &amp; unlocks higher building levels (upgrade first when capped).</li>
+              <li>🌾 Farm · 🪵 Lumber Mill · 🪨 Quarry · 🪙 Gold Mine — produce each resource. <b>Gold unlocks expansion.</b></li>
+              <li>⚔️ <b>Barracks</b> — train troops. ⚓ <b>Harbor</b> — unlock the sea (coastal only). 🧱 <b>Wall</b> — +10% defense/level.</li>
+            </ul>
+
+            <h3>3. Expand: nodes, outposts &amp; caravans</h3>
+            <ul>
+              <li>The map has resource nodes: 🌲 forest, ⛰️ stone, ✨ gold, 🌾 fertile, 🐟 fish.</li>
+              <li>Claim one with an <b>outpost</b> (within ~600 km of a city); it stockpiles goods on site.</li>
+              <li>📦 <b>Caravans</b> auto-haul the stock home — visible to everyone and <b>raidable</b>, so an undefended supply line is a target.</li>
+            </ul>
+
+            <h3>4. Roads &amp; logistics 🛤</h3>
+            <ul>
+              <li><b>Draw the road path yourself</b> — cost scales with length, so shorter is cheaper.</li>
+              <li>🔗 <b>Connectors</b>: a short on-ramp that snaps onto an existing road joins the whole network cheaply.</li>
+              <li>Roads <b>fuse into one web</b> and shipments take the fastest path through it automatically.</li>
+              <li>🔁 <b>Supply routes</b>: set once, auto-ships cargo between two of your cities on repeat.</li>
+              <li>🧨 Roads are <b>attackable</b> — razing an enemy road strips its speed bonus. Cutting supply is a tactic.</li>
+            </ul>
+
+            <h3>5. The sea ⚓</h3>
+            <ul>
+              <li>A <b>Harbor</b> lets a coastal city build <b>⛵ Merchant Ships</b> (carry cargo) and <b>🚢 War Galleys</b> (carry armies — 10 units each).</li>
+              <li><b>Sea roads</b> need a Harbor at both ends and <b>consume Merchant Ships</b> — a ship-poor port can be cut off.</li>
+              <li><b>Settling overseas</b> needs a settler fleet (Harbor + a Merchant Ship). No presence across water without a port.</li>
+            </ul>
+
+            <h3>6. Many cities 🏙</h3>
+            <ul>
+              <li>Rule a capital + up to <b>20 colonies</b>. Every <b>400 🪙 gold</b> you hold unlocks one more city slot.</li>
+              <li>You name each colony. <b>Conquered cities ignore the slot gate</b> — they're spoils of war.</li>
+            </ul>
+
+            <h3>7. Trade 💱</h3>
+            <ul>
+              <li><b>Transfer</b> 🚚 goods between your own cities.</li>
+              <li><b>Market orders</b>: post a buy/sell order (food, wood, stone). Matches settle gold instantly; goods ship by (raidable) caravan.</li>
+            </ul>
+
+            <h3>8. Diplomacy 🕊</h3>
+            <ul>
+              <li>Click an enemy city to <b>demand tribute</b> 🎁, <b>offer a truce</b>, or <b>offer permanent peace</b>.</li>
+              <li>🤝 <b>Alliances</b> — band together, with a private alliance chat.</li>
+              <li>🚩 <b>Oathbreaking</b>: you <i>can</i> attack under a truce, but it shatters and you're publicly branded an oathbreaker on every city. Betrayal has a reputation cost.</li>
+            </ul>
+
+            <h3>9. War ⚔️</h3>
+            <ul>
+              <li>Train <b>militia</b> (cheap), <b>knights</b> (strong), <b>catapults</b> (siege — smash walls, level roads in one hit).</li>
+              <li>Attack a city, outpost, caravan, or road. Combat is attack vs defense; <b>walls +10%/level</b> (catapults breach them).</li>
+              <li>Win a city assault → choose: <b>⚔️ Raid</b> (loot), <b>💥 Sack</b> (demolish buildings), or <b>👑 Conquer</b> (take it — needs walls at 0 &amp; a free slot).</li>
+              <li>🛡 <b>Escorts</b>: send troops with a shipment; raiders see the size but not the composition.</li>
+              <li>Armies march around coastlines and through real chokepoints (Gibraltar, Suez, Panama…). Geography shapes every war.</li>
+            </ul>
+
+            <h3>Quick start ✅</h3>
+            <ol>
+              <li>Found your capital on good land.</li>
+              <li>Upgrade Farm / Lumber Mill / Quarry / Gold Mine; raise the Town Hall when capped.</li>
+              <li>Outpost nearby nodes; let caravans bring goods home.</li>
+              <li>Lay a road or a cheap connector to speed supply.</li>
+              <li>Stack gold → unlock city slots → settle a colony (coastal for a Harbor).</li>
+              <li>Meet the neighbors: trade, demand tribute, sign truces — or build a Barracks and go to war.</li>
+              <li>Watch your caravans — an unescorted supply line is someone else's payday.</li>
+            </ol>
+            <p class="dim">Now go claim your corner of the planet. 🌍</p>
+          </div>
         </div>
       </div>
 
