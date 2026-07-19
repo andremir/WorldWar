@@ -130,8 +130,14 @@ async function runWorld(w) {
   try { closeSync(srvLog); } catch { /* already gone */ }
   await sleep(1500); // let the ledger flush before the next batch reuses resources
   const ok = existsSync(join(SERVER_DIR, runOut));
-  if (ok && !KEEP_LOGS) { try { rmSync(join(SERVER_DIR, rel(`${EXP}-w${w.idx}-server.log`))); } catch { /* */ } }
-  for (const f of [`${EXP}-w${w.idx}-wal.log`, `${EXP}-w${w.idx}-wal.log.bak`]) { try { rmSync(join(SERVER_DIR, rel(f))); } catch { /* not there */ } }
+  // Under NO_SAVE the WAL never rotates, so the per-world wal.log is a COMPLETE
+  // raw client-action stream — worth keeping for action-level ML studies. Keep
+  // it (and the server log) when --keepLogs is set; otherwise clean up.
+  if (ok && !KEEP_LOGS) {
+    for (const f of [`${EXP}-w${w.idx}-server.log`, `${EXP}-w${w.idx}-wal.log`, `${EXP}-w${w.idx}-wal.log.bak`, `${EXP}-w${w.idx}-wal.log.prev`]) {
+      try { rmSync(join(SERVER_DIR, rel(f))); } catch { /* not there */ }
+    }
+  }
   console.log(`  ${tag}: done${ok ? '' : ' (NO run file!)'}`);
   return { ...w, ok, port, ledger, runOut, declog };
 }
