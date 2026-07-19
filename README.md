@@ -2,13 +2,28 @@
 
 A massively-multiplayer strategy game where **every player on the planet shares one persistent Earth map**. Found a city anywhere on the real world map, claim the resources around you, run supply chains, build roads and war galleys, and raid your neighbors — on real geography with real land/sea rules.
 
+**It is also a controlled environment for multi-agent AI research.** The same
+game can be populated by scripted, reinforcement-learning, or LLM agents (Claude
+or Meta Muse), and the platform runs *randomized causal experiments* on them —
+e.g. it has shown that giving an LLM agent more of the world to see makes it
+measurably **less violent**, the opposite of a trained RL agent. If you're here
+for the ML side, jump to [🔬 Multi-agent research platform](#-multi-agent-research-platform).
+
 ## Why this design
 
 A true real-time RTS (unit micro like Age of Empires) can't run with the whole world on one map. WorldWar uses the **persistent-empire model** (Travian / Clash of Clans lineage): buildings, armies, and caravans take real time, battles resolve when armies arrive, and the server only needs to process events — the architecture that scales to one shared world.
 
 ## Running it
 
+**Prerequisites:** Node.js 20+ (developed on 22) and npm. No database, Redis, or
+cloud services required — the whole stack runs from `npm install`. It's a single
+npm-workspaces repo (`server`, `client`, `shared`); one install at the root wires
+up all three. To *play* you also need a Firebase sign-in (see below); to run the
+**research/ML experiments** you additionally need an LLM API key (see
+[Multi-agent research platform](#-multi-agent-research-platform)).
+
 ```bash
+git clone https://github.com/andremir/WorldWar.git && cd WorldWar
 npm install
 
 # terminal 1 — game server (ws://localhost:3001)
@@ -19,6 +34,11 @@ npm run dev:client
 ```
 
 Open http://localhost:5173, **sign in** (Google or email/password), name your empire, and click land to found your capital. Open a second browser (or incognito window) with a different account to play a rival empire and go to war.
+
+A **fresh clone starts with an empty world** (0 cities) — the server builds an
+empty Earth when no save file exists (`server/data/` is gitignored, so world
+state never ships in the repo). The first player to sign in founds the first
+city.
 
 ## Accounts (Firebase Authentication)
 
@@ -46,6 +66,13 @@ Firebase project: **`worldwar-game-0276`** (Email/Password and Google providers 
 | `GATEWAYS` | `2` | Number of gateway processes (WebSocket termination + per-session work). Size to CPU cores in production. |
 | `PATH_WORKERS` | `2` | Worker threads for attack pathfinding (`0` = compute inline on the sim thread). |
 | `METRICS` | _(unset)_ | When `1`, log sim tick + publication p95 every 10 s. |
+| `RESEARCH` | _(unset)_ | When `1`, append every game event (who did what to whom, outcomes) to a JSONL research ledger — the primary data source for experiments. |
+| `RESEARCH_LOG` | `data/research.jsonl` | Where the research ledger is written. |
+| `NO_SAVE` | _(unset)_ | When `1`, load the world snapshot **read-only and never persist**. Used by research runs so many concurrent servers can't corrupt a shared save. |
+| `ANTHROPIC_API_KEY` | _(unset)_ | API key for Claude (Haiku) LLM agents. Only needed to run LLM experiments. |
+| `META_API_KEY` | _(unset)_ | API key for the Meta Model API (Muse Spark 1.1) LLM agents. |
+| `STRATEGIST_PROVIDER` | auto | `anthropic` or `meta` — which LLM backend the agents call (auto-inferred from the model id). |
+| `STRATEGIST_MODEL` | `claude-haiku-4-5-20251001` | LLM model id for agent decisions (e.g. `muse-spark-1.1`). |
 
 Deploy-specific values can live in `server/.env` (KEY=VALUE lines, gitignored — copy `server/.env.example`); real environment variables take precedence.
 
@@ -121,16 +148,94 @@ node test/bots.mjs 100 30   # load harness: N bots playing; reports per-bot band
 node test/marches.mjs 200   # 2d gate: 200 long-range attacks — pathfinding in workers, tick must stay smooth (fresh server)
 ```
 
-## AI agents, load testing & game research
+## 🔬 Multi-agent research platform
 
-`server/agents/` is a full agent stack on top of the public protocol — see [`server/agents/README.md`](server/agents/README.md):
+Beyond being a game, WorldWar is a controlled environment for studying **emergent
+multi-agent behavior** — cooperation, conflict, diplomacy, and how they respond
+to interventions. `server/agents/` is a full agent stack on the public protocol.
+The detailed, chronological experiment log (every result, method, and caveat)
+lives in **[`server/agents/README.md`](server/agents/README.md)**; this is the map.
 
-- **Agent SDK** (`client.ts`): headless client with `observe()` / `act()` (act RTT = action-feedback latency).
-- **Persona swarm** (`swarm.ts`): thousands of rule-based Farmers/Traders/Warlords/Turtles that found cities, trade, raid and negotiate — the realistic user-limit test. Measured: **1,000 agents on one laptop, action RTT p95 135 ms, all gates green**.
-- **LLM strategists** (`strategists.ts`): Claude Haiku sets each empire's strategy at a slow cadence; personas execute it (~$0.05–0.10 per agent-hour).
-- **WorldWarEnv** (`env.ts`) + **tournaments**: Gym-style `reset()/step()` environment with configurable rewards; every episode's WAL doubles as a deterministic action dataset (`export-episode.mjs`).
-- **MLflow tracking** (`mlflow.ts`): swarm stages and tournament reward curves log to any `MLFLOW_TRACKING_URI` (start one with `mlflow server --backend-store-uri sqlite:///mlflow.db`).
-- **🧪 The Lab** (`cd server && npm run lab` → http://127.0.0.1:4600): a web control room — launch any experiment from a form (with queueing and scheduling), watch live charts stream from MLflow, compare past runs, and start/stop a managed test game server. No CLI required.
+### Three policy tiers (same game, swappable brains)
+
+| Tier | Cost | What it is |
+| --- | --- | --- |
+| **Scripted personas** | free | Rule-based Farmers/Traders/Warlords/Turtles (`--mode goals`/`persona`). Also the realistic load test: **1,000 agents on one laptop, action-RTT p95 135 ms**. |
+| **Trained RL (DQN)** | free (local) | Deep-Q agents over a macro action menu (`--mode brain`), trained via `agents/py/train_dqn.py`. Local inference — no API cost. |
+| **LLM strategists** | paid (API) | Each empire's every decision is an LLM call (`--mode llm`) — pick a stance *and* name concrete targets (extort *this* rival, ally with *that* one, conquer *that* city). Runs on **Claude Haiku** or **Meta's Muse Spark 1.1** via a one-flag provider swap. |
+
+Swapping the LLM is one environment variable:
+```bash
+# default: Claude Haiku (needs ANTHROPIC_API_KEY)
+npx tsx agents/swarm.ts --url ws://localhost:3001 --mode llm --ramp 20 --stage 300
+# Meta Muse Spark 1.1 (needs META_API_KEY) — a reasoning model
+STRATEGIST_PROVIDER=meta STRATEGIST_MODEL=muse-spark-1.1 npx tsx agents/swarm.ts ... --mode llm
+```
+
+### Randomized-intervention experiments
+
+The platform's core capability is **causal experiments on agent populations**.
+The worked example is *information exposure*: randomly assign agents a **wide**
+(12°) or **narrow** (4°) map viewport and measure how it changes their behavior.
+
+- **Single world:** `agents/swarm.ts --treat viewport:0.5` (50 % treated) →
+  `agents/analyze-exposure.mjs` computes two-proportion effects with CIs.
+- **Many independent worlds:** `agents/run-multiworld.mjs` spins up N isolated
+  game servers across a saturation gradient (0/25/50/75/100 % treated) →
+  `agents/analyze-multiworld.mjs` treats **the world as the unit of
+  randomization** and reports the direct effect (cluster SE), the world-level
+  effect (permutation-inference p-value, no independence assumption), and
+  spillover — the design needed to separate "I behave differently" from "enough
+  informed agents reshape the whole network."
+
+```bash
+# a full powered sweep (needs an LLM key); ~$25–35 on Haiku, prints MEASURED cost at the end
+node agents/run-multiworld.mjs --exp study1 --sats 0,0.25,0.5,0.75,1 --reps 3 --agents 30
+node agents/analyze-multiworld.mjs agents/results/study1-manifest.json
+
+# test the whole orchestration for FREE (scripted agents, no API calls):
+node agents/run-multiworld.mjs --exp dry --sats 0,1 --reps 1 --agents 12 --stage 30 --mode goals
+```
+
+### What the experiments have found
+
+Across scripted, RL, and LLM agents, on the same randomized viewport intervention:
+
+- **Scripted agents:** no effect — they don't consume distant information.
+- **Trained RL (DQN):** wider viewport → **6× more diplomacy** (z = 4.78). RL
+  learns to *weaponize* extra information.
+- **LLM (Haiku), powered 15-world sweep:** wider viewport → **significantly less
+  violence** (battle world-level permutation p = 0.001, direct effect p = 0.001;
+  battles fall to zero when every agent is wide). The mechanism is in the logs —
+  wide agents choose the "raid" stance far less often. A stronger policy
+  *pacifies* with information where the coarse RL policy weaponized it.
+
+*(Caveats are documented per-experiment in the agents README — single model,
+finite worlds, within-world vs network effects. Read them before citing.)*
+
+### Data capture (for downstream ML)
+
+Every run is instrumented so nothing is a guess:
+- **Research ledger** (`RESEARCH=1`): append-only JSONL of every game event —
+  who did what to whom, with outcomes. The authoritative behavior dataset.
+- **Decision logs** (`--declog`): per LLM call — chosen stance, target, prompt
+  rival-count, tokens, latency, errors, measured cost.
+- **Write-ahead log** (WAL): the raw client-action stream; `export-episode.mjs`
+  turns a run into a deterministic action dataset for offline RL.
+- **Reproducibility manifest**: each run records the exact commit (incl. a
+  dirty-tree diff hash), command, model, cadence, and seeds.
+
+### Tooling
+
+- **Agent SDK** (`client.ts`): headless client with `observe()` / `act()`.
+- **WorldWarEnv** (`env.ts`) + tournaments: Gym-style `reset()/step()` with configurable rewards.
+- **MLflow** (`mlflow.ts`): stages and reward curves log to any `MLFLOW_TRACKING_URI` (`mlflow server --backend-store-uri sqlite:///mlflow.db`).
+- **🧪 The Lab** (`cd server && npm run lab` → http://127.0.0.1:4600): a web control room to launch experiments from a form, watch live MLflow charts, and manage a test server — no CLI required.
+
+> **Cost note.** Only `--mode llm` runs cost money (one API call per agent
+> decision, dominated by input tokens). Scripted and RL runs, the full test
+> suite, and all infra/orchestration testing are **free**. Every LLM run prints
+> its measured token cost on exit; size the scale to the budget.
 
 ## Roadmap to "world-size"
 
