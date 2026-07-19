@@ -124,6 +124,11 @@ The server builds a **0.25° land/water grid of the real Earth** at boot from Na
 
 ## Gameplay
 
+> **New player?** Read the **[Player's Guide](docs/PLAYER_GUIDE.md)** — a
+> friendly walkthrough of everything you can do (economy, expansion, roads &
+> logistics, the sea, trade, diplomacy, and war). The notes below are the terse
+> reference.
+
 - **City economy**: Farm/Lumber Mill/Quarry/Gold Mine produce a base income; Town Hall caps storage and gates building levels.
 - **Resource nodes** 🌲⛰️✨🌾🐟 spawn on the map around each city. Claim one with an **outpost** (within 600 km); it stockpiles goods on site.
 - **Caravans** 📦 automatically haul outpost stock home along real routes — visible to every player, and **raidable**: click an enemy caravan, send troops, and the server computes an interception course. Too slow to catch it and the raid is refused.
