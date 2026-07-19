@@ -65,6 +65,13 @@ so it's for **local play, demos, and the automated tests only** — real
 deployments use Firebase and leave it off. The entire **research/experiment
 stack never touches Firebase** — agents always use this same test-auth path.
 
+### Deploy to the cloud
+
+One Docker container runs the server *and* serves the client from the same
+domain — a single cloud service, no database. See **[`docs/DEPLOY.md`](docs/DEPLOY.md)**
+for the Railway recipe (and a local `docker run` to test the exact image).
+Live demo: **https://worldwar-production.up.railway.app**.
+
 ## Accounts (Firebase Authentication)
 
 Players sign in with **Google** or **email/password** via Firebase Auth. Your empire is bound to your Firebase UID, so signing in on any browser or device resumes the same city — identity no longer lives in the browser.
