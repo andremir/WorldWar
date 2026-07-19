@@ -6,6 +6,7 @@ import { Soundtrack } from './music.ts';
 import {
   authErrorMessage,
   currentEmail,
+  firebaseConfigured,
   logOut,
   registerWithEmail,
   signInWithEmail,
@@ -367,6 +368,12 @@ function loginAsGuest() {
 if (GUEST_ENABLED) {
   $('#guest-section').classList.remove('hidden');
   $('#guest-btn').addEventListener('click', loginAsGuest);
+}
+
+// No Firebase project configured → hide the account sign-in forms; guest only.
+if (!firebaseConfigured) {
+  $('#firebase-forms').classList.add('hidden');
+  $('#guest-divider').classList.add('hidden');
 }
 
 // React to Firebase auth state. Fires on load (restoring a saved session),

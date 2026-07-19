@@ -1,6 +1,10 @@
-// Firebase client auth. These config values are public identifiers (safe to
-// ship in the browser) — access is governed by Firebase Auth + authorized
-// domains, not by hiding this config.
+// Firebase client auth. The config is read from VITE_FIREBASE_* env vars (see
+// client/.env.example) — a public repo ships no project reference, and anyone
+// who forks it points at their own Firebase project. Firebase web config values
+// are public identifiers anyway (access is governed by Firebase Auth + authorized
+// domains), but keeping them out of source means a fork can't touch your project.
+// When unconfigured, account sign-in is unavailable and the client offers only
+// guest play.
 import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
@@ -15,45 +19,52 @@ import {
 } from 'firebase/auth';
 
 const firebaseConfig = {
-  apiKey: 'AIzaSyAIWmd07cuOYVcTs8MIJZpMWRVae0H_opw',
-  authDomain: 'worldwar-game-0276.firebaseapp.com',
-  projectId: 'worldwar-game-0276',
-  storageBucket: 'worldwar-game-0276.firebasestorage.app',
-  messagingSenderId: '604765194627',
-  appId: '1:604765194627:web:c6ffe7a45b5025d0ea4eb6',
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
 };
 
-const app = initializeApp(firebaseConfig);
-export const auth = getAuth(app);
+/** True when a Firebase project is configured. When false, only guest play is
+ * offered (the client hides the account sign-in forms). */
+export const firebaseConfigured = !!firebaseConfig.apiKey;
+
+const app = firebaseConfigured ? initializeApp(firebaseConfig) : null;
+export const auth = app ? getAuth(app) : null;
 const googleProvider = new GoogleAuthProvider();
+const notConfigured = () => Promise.reject(new Error('Firebase is not configured — set VITE_FIREBASE_* or play as guest.'));
 
 export function currentEmail(): string | null {
-  return auth.currentUser?.email ?? null;
+  return auth?.currentUser?.email ?? null;
 }
 
 export function watchUser(cb: (user: User | null) => void) {
-  onAuthStateChanged(auth, cb);
+  if (auth) onAuthStateChanged(auth, cb);
 }
 
-/** Fires whenever the ID token is refreshed, so we can re-auth the socket. */
+/** Fires whenever the ID token is refreshed, so we can re-auth the socket.
+ * With no Firebase, fires once with null so the app shows the (guest) sign-in screen. */
 export function watchToken(cb: (user: User | null) => void) {
-  onIdTokenChanged(auth, cb);
+  if (auth) onIdTokenChanged(auth, cb);
+  else cb(null);
 }
 
 export function signInWithGoogle() {
-  return signInWithPopup(auth, googleProvider);
+  return auth ? signInWithPopup(auth, googleProvider) : notConfigured();
 }
 
 export function signInWithEmail(email: string, password: string) {
-  return signInWithEmailAndPassword(auth, email, password);
+  return auth ? signInWithEmailAndPassword(auth, email, password) : notConfigured();
 }
 
 export function registerWithEmail(email: string, password: string) {
-  return createUserWithEmailAndPassword(auth, email, password);
+  return auth ? createUserWithEmailAndPassword(auth, email, password) : notConfigured();
 }
 
 export function logOut() {
-  return signOut(auth);
+  return auth ? signOut(auth) : Promise.resolve();
 }
 
 /** A human-friendly message for the common Firebase auth error codes. */

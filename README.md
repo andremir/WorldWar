@@ -76,7 +76,17 @@ How it works end to end:
 3. The server verifies the token with the Firebase Admin SDK — using only the project ID, which needs no service-account secret (`server/src/firebase.ts`) — and looks up or creates the empire by UID. A brand-new account is asked to name its empire; a returning one drops straight into its city.
 4. The Firebase SDK auto-refreshes the ID token (~hourly); the client re-auths the socket transparently.
 
-Firebase project: **`worldwar-game-0276`** (Email/Password and Google providers enabled). The web config in `client/src/firebase.ts` contains only public identifiers — safe to commit; access is governed by Firebase Auth and its authorized-domains list (`localhost` is allowed for dev).
+**Configuring Firebase (bring your own project):** the client reads its Firebase
+web config from `VITE_FIREBASE_*` env vars — **copy `client/.env.example` to
+`client/.env`** and fill in your own Firebase project's web-app config (Firebase
+console → Project settings → Your apps → SDK setup). No project reference ships in
+source, so a public fork points at *its own* Firebase, never yours. Firebase web
+config values are public identifiers anyway (access is governed by Firebase Auth
+rules + authorized domains — add `localhost` for dev), but keeping them in a
+gitignored `.env` means a fork can't touch your project. **Leave them unset to run
+guest-only** — the client hides the account forms and offers just "Play as guest".
+On the server side, set `FIREBASE_PROJECT_ID` to the same project so it trusts
+those tokens.
 
 ### Configuration (env vars for the server)
 
