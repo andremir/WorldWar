@@ -1,6 +1,11 @@
 import type { ClientMsg, ServerMsg } from '../../shared/types.ts';
 
-const WS_URL = import.meta.env.VITE_WS_URL ?? `ws://${location.hostname}:3001`;
+// In production the client is served from the same origin as the server (one
+// Railway service), so connect same-origin over wss. In local dev the server is
+// on :3001. VITE_WS_URL overrides both.
+const WS_URL =
+  import.meta.env.VITE_WS_URL ??
+  (location.protocol === 'https:' ? `wss://${location.host}` : `ws://${location.hostname}:3001`);
 
 type Handler = (msg: ServerMsg) => void;
 

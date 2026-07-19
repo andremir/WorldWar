@@ -12,6 +12,8 @@
  */
 import http from 'node:http';
 import type { Socket } from 'node:net';
+import { readFile } from 'node:fs/promises';
+import { extname, join, normalize } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import type {
   ArmyView,
@@ -542,6 +544,40 @@ async function handleMessage(session: Session, msg: ClientMsg) {
 // ---- WebSocket plumbing ----
 
 const httpServer = http.createServer();
+
+// Optionally serve the built web client from the same origin/port (CLIENT_DIR),
+// so a single-service deploy (e.g. Railway) needs one domain: plain HTTP GETs
+// return static files with an SPA fallback, while WebSocket upgrades still go to
+// the WebSocketServer below. In local dev CLIENT_DIR is unset and Vite serves
+// the client separately.
+const CLIENT_DIR = process.env.CLIENT_DIR;
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css',
+  '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png',
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.ico': 'image/x-icon',
+  '.webp': 'image/webp', '.woff': 'font/woff', '.woff2': 'font/woff2', '.map': 'application/json',
+};
+if (CLIENT_DIR) {
+  httpServer.on('request', (req, res) => {
+    void (async () => {
+      const path = decodeURIComponent((req.url ?? '/').split('?')[0]);
+      const rel = normalize(path).replace(/^(\.\.[/\\])+/, '').replace(/^\/+/, '');
+      const wanted = rel === '' ? 'index.html' : rel;
+      for (const candidate of [wanted, 'index.html']) {
+        try {
+          const body = await readFile(join(CLIENT_DIR, candidate));
+          res.writeHead(200, { 'content-type': MIME[extname(candidate)] ?? 'application/octet-stream' });
+          return res.end(body);
+        } catch {
+          /* try SPA fallback */
+        }
+      }
+      res.writeHead(404, { 'content-type': 'text/plain' });
+      res.end('Not found');
+    })();
+  });
+}
+
 // 64 KiB is far above any legitimate message (drawn road paths included) and
 // far below anything that could hurt us.
 const wss = new WebSocketServer({ server: httpServer, maxPayload: 64 * 1024 });

@@ -1,0 +1,14 @@
+**/node_modules
+.git
+.gitignore
+# never bake local world state, secrets, logs, or research artifacts into an image
+server/data
+server/.env
+client/.env
+server/agents/results
+server/agents/mlruns
+server/agents/mlartifacts
+server/agents/mlflow.db
+**/*.log
+client/dist
+docs
