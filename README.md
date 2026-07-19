@@ -35,6 +35,10 @@ npm run dev:client
 
 Open http://localhost:5173, **sign in** (Google or email/password), name your empire, and click land to found your capital. Open a second browser (or incognito window) with a different account to play a rival empire and go to war.
 
+> **No Firebase account? Fastest way to try it:** start the server with
+> `ALLOW_TEST_AUTH=1 npm run dev:server` and click **"🎮 Play as guest"** — the
+> full game with zero account setup. See [Play with no accounts](#play-with-no-accounts-guest-mode) below.
+
 A **fresh clone starts with an empty world** (0 cities) — the server builds an
 empty Earth when no save file exists (`server/data/` is gitignored, so world
 state never ships in the repo). The first player to sign in founds the first
@@ -177,6 +181,9 @@ to interventions. `server/agents/` is a full agent stack on the public protocol.
 The detailed, chronological experiment log (every result, method, and caveat)
 lives in **[`server/agents/README.md`](server/agents/README.md)**; this is the map.
 
+> All the agent commands below run from the **`server/`** directory (`cd server`).
+> LLM runs read the API key from `server/.env` (copy `server/.env.example`).
+
 ### Three policy tiers (same game, swappable brains)
 
 | Tier | Cost | What it is |
@@ -266,4 +273,4 @@ Every run is instrumented so nothing is a guess:
 2. ~~**Delta updates**~~ — ✅ done: per-entity hash diffing sends only what changed (~1.4 KB/s per active player @ 300 bots); write-ahead log + deterministic replay means a `kill -9` loses zero accepted actions.
 3. ~~**Gateway split (2c) + worker offload (2d)**~~ — ✅ done, without Redis: N gateway processes take the sockets/filtering/diffing (1,000 active bots: sim tick p95 <1 ms), pathfinding and snapshot writes run in worker threads (200 simultaneous long marches with zero tick impact).
 4. **Sharding by geography** — partition the globe into regions, one process per region; armies crossing borders become inter-shard messages. Trigger: ~5–10k concurrent on one box.
-5. **More depth** — alliances, trade between players, tech tree, leaderboards, naval blockades.
+5. **More depth** — ✅ alliances (form/join/leave), player-to-player market trade, tribute/truce/peace diplomacy, and leaderboards are in; still ahead: tech tree, naval blockades, richer victory conditions.
