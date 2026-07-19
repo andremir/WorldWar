@@ -40,6 +40,27 @@ empty Earth when no save file exists (`server/data/` is gitignored, so world
 state never ships in the repo). The first player to sign in founds the first
 city.
 
+### Play with no accounts (guest mode)
+
+Firebase sign-in is the default, but you can play **without any Firebase project
+or account** — useful for a fresh-clone demo or evaluation. Start the server
+with `ALLOW_TEST_AUTH=1` and the client shows a **"🎮 Play as guest"** button
+that authenticates with a local test identity (stored in the browser, so your
+empire persists across reloads):
+
+```bash
+# terminal 1 — server in guest-friendly mode (local/dev only — never in production)
+ALLOW_TEST_AUTH=1 npm run dev:server
+# terminal 2
+npm run dev:client   # → http://localhost:5173, click "Play as guest"
+```
+
+The guest button appears automatically in dev; for a static build, enable it with
+`VITE_ALLOW_GUEST=1`. Note that `ALLOW_TEST_AUTH=1` lets anyone forge an identity,
+so it's for **local play, demos, and the automated tests only** — real
+deployments use Firebase and leave it off. The entire **research/experiment
+stack never touches Firebase** — agents always use this same test-auth path.
+
 ## Accounts (Firebase Authentication)
 
 Players sign in with **Google** or **email/password** via Firebase Auth. Your empire is bound to your Firebase UID, so signing in on any browser or device resumes the same city — identity no longer lives in the browser.

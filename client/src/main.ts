@@ -313,7 +313,7 @@ function showNameForm() {
   $('#auth-forms').classList.add('hidden');
   $('#name-form').classList.remove('hidden');
   $('#auth-loading').classList.add('hidden');
-  $('#signed-email').textContent = currentEmail() ?? '';
+  $('#signed-email').textContent = currentEmail() ?? guestEmail ?? '';
   ($('#empire-input') as HTMLInputElement).focus();
 }
 
@@ -338,6 +338,37 @@ function showAuthError(text: string) {
   $(slot).textContent = text;
 }
 
+// ---- guest / dev login (no Firebase) ----
+// A local play mode that sends a test:<uid> token instead of a Firebase token.
+// The server accepts it only when started with ALLOW_TEST_AUTH=1. Lets anyone
+// run the full game on a fresh clone with no Firebase project or account setup.
+// Enabled in dev, or in a build with VITE_ALLOW_GUEST=1.
+const GUEST_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ALLOW_GUEST === '1';
+let guestEmail: string | null = null;
+
+function guestUid(): string {
+  let id = localStorage.getItem('ww-guest-uid');
+  if (!id) {
+    id = 'guest-' + Math.random().toString(36).slice(2, 10);
+    localStorage.setItem('ww-guest-uid', id);
+  }
+  return id;
+}
+
+function loginAsGuest() {
+  const uid = guestUid();
+  guestEmail = `${uid}@guest.local`;
+  idToken = `test:${uid}:${guestEmail}`;
+  localStorage.setItem('ww-guest-active', '1');
+  if (!myPlayerId) showLoading();
+  authWithServer();
+}
+
+if (GUEST_ENABLED) {
+  $('#guest-section').classList.remove('hidden');
+  $('#guest-btn').addEventListener('click', loginAsGuest);
+}
+
 // React to Firebase auth state. Fires on load (restoring a saved session),
 // after sign-in, on sign-out, and whenever the ID token refreshes (~hourly).
 watchToken(async (user: User | null) => {
@@ -350,6 +381,11 @@ watchToken(async (user: User | null) => {
     myPlayerId = null;
     state = null;
     flownToCity = false;
+    // Restore a guest session if one was active (no Firebase user to fire).
+    if (GUEST_ENABLED && localStorage.getItem('ww-guest-active')) {
+      loginAsGuest();
+      return;
+    }
     showAuthForms();
   }
 });
@@ -402,8 +438,20 @@ function submitName() {
   authWithServer();
 }
 
-$('#signout-link').addEventListener('click', () => logOut());
-$('#topbar-signout').addEventListener('click', () => logOut());
+function handleSignOut() {
+  // Clear a guest session (Firebase's watchToken won't fire for guests), then
+  // reset local state and sign out of Firebase too (a no-op for guests).
+  localStorage.removeItem('ww-guest-active');
+  guestEmail = null;
+  idToken = null;
+  myPlayerId = null;
+  state = null;
+  flownToCity = false;
+  void logOut();
+  showAuthForms();
+}
+$('#signout-link').addEventListener('click', handleSignOut);
+$('#topbar-signout').addEventListener('click', handleSignOut);
 
 // ---- soundtrack (generative, see music.ts) ----
 
