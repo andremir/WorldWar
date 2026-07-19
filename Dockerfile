@@ -9,9 +9,22 @@ COPY client/package.json ./client/package.json
 RUN cd client && npm install --no-audit --no-fund
 COPY shared ./shared
 COPY client ./client
-# Guest login on (no Firebase needed for a public demo). To use Firebase instead,
-# pass VITE_FIREBASE_* build args and drop VITE_ALLOW_GUEST.
-ENV VITE_ALLOW_GUEST=1
+# Firebase web config is baked into the client at build time (public identifiers).
+# Railway passes these as build args from the service variables; if unset, the
+# client runs guest-only. Guest login stays on as an instant-demo fallback.
+ARG VITE_FIREBASE_API_KEY
+ARG VITE_FIREBASE_AUTH_DOMAIN
+ARG VITE_FIREBASE_PROJECT_ID
+ARG VITE_FIREBASE_STORAGE_BUCKET
+ARG VITE_FIREBASE_MESSAGING_SENDER_ID
+ARG VITE_FIREBASE_APP_ID
+ENV VITE_ALLOW_GUEST=1 \
+    VITE_FIREBASE_API_KEY=$VITE_FIREBASE_API_KEY \
+    VITE_FIREBASE_AUTH_DOMAIN=$VITE_FIREBASE_AUTH_DOMAIN \
+    VITE_FIREBASE_PROJECT_ID=$VITE_FIREBASE_PROJECT_ID \
+    VITE_FIREBASE_STORAGE_BUCKET=$VITE_FIREBASE_STORAGE_BUCKET \
+    VITE_FIREBASE_MESSAGING_SENDER_ID=$VITE_FIREBASE_MESSAGING_SENDER_ID \
+    VITE_FIREBASE_APP_ID=$VITE_FIREBASE_APP_ID
 RUN cd client && npx vite build
 
 # ---- stage 2: server runtime ----
