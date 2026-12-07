@@ -1,7 +1,8 @@
 /**
  * Minimal MLflow tracking client over its REST API — no Python in this repo.
- * Point MLFLOW_TRACKING_URI at a tracking server (default http://localhost:5000;
- * start one with `pip install mlflow && mlflow ui`). Every method degrades to a
+ * Point MLFLOW_TRACKING_URI at a tracking server (default: the shared server on
+ * the Mac mini, tailnet only; `http://localhost:5000` for a local `mlflow ui`,
+ * though macOS AirPlay Receiver also uses port 5000). Every method degrades to a
  * no-op (with one warning) when the server is unreachable, so harnesses run
  * fine without MLflow and log automatically when it's up.
  */
@@ -11,7 +12,7 @@ export class Mlflow {
   private dead = false;
   private warned = false;
 
-  constructor(base = process.env.MLFLOW_TRACKING_URI ?? 'http://localhost:5000') {
+  constructor(base = process.env.MLFLOW_TRACKING_URI ?? 'https://minis-mac-mini.tail43dd46.ts.net:5443') {
     this.base = base.replace(/\/$/, '');
   }
 
